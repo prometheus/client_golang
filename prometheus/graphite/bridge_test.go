@@ -30,7 +30,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
+	"google.golang.org/protobuf/proto"
 
 	dto "github.com/prometheus/client_model/go"
 
@@ -87,8 +89,12 @@ func TestWriteTags(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			buf.Reset()
-			m := model.Metric{model.MetricNameLabel: "m", model.LabelName(tc.label): model.LabelValue(tc.value)}
-			if err := writeMetric(w, m, true); err != nil {
+			name, value := "m", tc.value
+			label := tc.label
+			if err := writeSanitized(w, name); err != nil {
+				t.Fatalf("write failed: %v", err)
+			}
+			if err := writeTagLabels(w, []*dto.LabelPair{{Name: &label, Value: &value}}, nil); err != nil {
 				t.Fatalf("write failed: %v", err)
 			}
 			if err := w.Flush(); err != nil {
@@ -441,6 +447,36 @@ func TestPush(t *testing.T) {
 	}
 }
 
+func BenchmarkWriteMetrics(b *testing.B) {
+	for _, n := range []int{20, 200} {
+		for _, tags := range []bool{false, true} {
+			b.Run(fmt.Sprintf("series=%d/tags=%t", n, tags), func(b *testing.B) {
+				reg := prometheus.NewRegistry()
+				c := prometheus.NewCounterVec(prometheus.CounterOpts{
+					Name: "requests_total",
+					Help: "Requests.",
+				}, []string{"path", "code"})
+				reg.MustRegister(c)
+				for i := range n {
+					c.WithLabelValues(fmt.Sprintf("/v1/resource/%d", i), "200").Add(float64(i + 1))
+				}
+				mfs, err := reg.Gather()
+				if err != nil {
+					b.Fatal(err)
+				}
+				var buf bytes.Buffer
+				b.ReportAllocs()
+				for b.Loop() {
+					buf.Reset()
+					if err := writeMetrics(&buf, mfs, tags, "app", model.Time(1477043083)); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func newMockGraphite(port string) (*mockGraphite, error) {
 	readc := make(chan string)
 	errc := make(chan error)
@@ -605,6 +641,107 @@ func TestReplaceInvalidRune(t *testing.T) {
 		got := replaceInvalidRune(tt.in)
 		if got != tt.want {
 			t.Fatalf("replaceInvalidRune(%q) = %q; want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func referenceWriteMetrics(w io.Writer, mfs []*dto.MetricFamily, useTags bool, prefix string, now model.Time) error {
+	vec, err := expfmt.ExtractSamples(&expfmt.DecodeOptions{Timestamp: now}, mfs...)
+	if err != nil {
+		return err
+	}
+	buf := bufio.NewWriter(w)
+	for _, s := range vec {
+		if prefix != "" {
+			buf.WriteString(prefix)
+			buf.WriteByte('.')
+		}
+		name := s.Metric[model.MetricNameLabel]
+		if err := writeSanitized(buf, string(name)); err != nil {
+			return err
+		}
+		var labelStrings []string
+		for label, value := range s.Metric {
+			if label == model.MetricNameLabel {
+				continue
+			}
+			if useTags {
+				v := sanitizeTag(string(value), ";")
+				if strings.HasPrefix(v, "~") {
+					v = "_" + v[1:]
+				}
+				labelStrings = append(labelStrings, ";"+sanitizeTag(string(label), ";!^=")+"="+v)
+			} else {
+				labelStrings = append(labelStrings, string(label)+" "+string(value))
+			}
+		}
+		sort.Strings(labelStrings)
+		for _, l := range labelStrings {
+			if useTags {
+				buf.WriteString(l)
+				continue
+			}
+			buf.WriteByte('.')
+			if err := writeSanitized(buf, l); err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(buf, " %g %d\n", s.Value, int64(s.Timestamp)/millisecondsPerSecond)
+	}
+	return buf.Flush()
+}
+
+func TestWriteMetricsMatchesExtractSamples(t *testing.T) {
+	lp := func(n, v string) *dto.LabelPair { return &dto.LabelPair{Name: proto.String(n), Value: proto.String(v)} }
+	labels := func() []*dto.LabelPair {
+		return []*dto.LabelPair{lp("a", "1"), lp("le", "user"), lp("quantile", "user"), lp("__name__", "user"), lp("z", "2")}
+	}
+	hist := &dto.Histogram{
+		SampleCount: proto.Uint64(3),
+		SampleSum:   proto.Float64(6),
+		Bucket: []*dto.Bucket{
+			{UpperBound: proto.Float64(0.5), CumulativeCount: proto.Uint64(1)},
+			{UpperBound: proto.Float64(1e6), CumulativeCount: proto.Uint64(2)},
+		},
+	}
+	sum := &dto.Summary{
+		SampleCount: proto.Uint64(3),
+		SampleSum:   proto.Float64(6),
+		Quantile: []*dto.Quantile{
+			{Quantile: proto.Float64(0.5), Value: proto.Float64(1)},
+			{Quantile: proto.Float64(0.99), Value: proto.Float64(2)},
+		},
+	}
+	mfs := []*dto.MetricFamily{
+		{Name: proto.String("h"), Type: dto.MetricType_HISTOGRAM.Enum(), Metric: []*dto.Metric{{Label: labels(), Histogram: hist}}},
+		{Name: proto.String("gh"), Type: dto.MetricType_GAUGE_HISTOGRAM.Enum(), Metric: []*dto.Metric{{Label: labels(), Histogram: hist}}},
+		{Name: proto.String("s"), Type: dto.MetricType_SUMMARY.Enum(), Metric: []*dto.Metric{{Label: labels(), Summary: sum}}},
+		{Name: proto.String("c"), Type: dto.MetricType_COUNTER.Enum(), Metric: []*dto.Metric{{Label: labels(), Counter: &dto.Counter{Value: proto.Float64(4)}}}},
+		{Name: proto.String("g"), Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Label: labels(), Gauge: &dto.Gauge{Value: proto.Float64(5)}}}},
+	}
+
+	for _, useTags := range []bool{false, true} {
+		for _, prefix := range []string{"", "p"} {
+			now := model.Time(1477043083)
+			var got, want bytes.Buffer
+			if err := writeMetrics(&got, mfs, useTags, prefix, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := referenceWriteMetrics(&want, mfs, useTags, prefix, now); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(got.String(), "\n") != strings.Count(want.String(), "\n") {
+				t.Fatalf("line count differs prefix=%q:\ngot:\n%s\nwant:\n%s", prefix, got.String(), want.String())
+			}
+			if useTags {
+				if err := checkLinesAreEqual(want.String(), got.String(), true); err != nil {
+					t.Fatalf("tags prefix=%q: %v", prefix, err)
+				}
+				continue
+			}
+			if got.String() != want.String() {
+				t.Fatalf("dots prefix=%q:\ngot:\n%s\nwant:\n%s", prefix, got.String(), want.String())
+			}
 		}
 	}
 }
