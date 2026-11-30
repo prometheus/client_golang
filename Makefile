@@ -25,10 +25,10 @@ deps:
 	cd exp && $(GO) mod tidy && $(GO) mod download
 
 .PHONY: test
-test: deps common-test test-exp
+test: deps common-test test-exp test-promnoexpvar
 
 .PHONY: test-short
-test-short: deps common-test-short test-exp-short
+test-short: deps common-test-short test-exp-short test-promnoexpvar
 
 .PHONY: update-go-version
 update-go-version:
@@ -70,6 +70,13 @@ test-exp:
 .PHONY: test-exp-short
 test-exp-short:
 	cd exp && $(GOTEST) -short $(GOOPTS) $(pkgs)
+
+# Checks that the module builds with the promnoexpvar build tag and that the
+# tag keeps the /debug/vars handler of the expvar package out of the program.
+.PHONY: test-promnoexpvar
+test-promnoexpvar:
+	$(GO) vet $(GOOPTS) -tags promnoexpvar ./...
+	$(GOTEST) $(test-flags) $(GOOPTS) -tags promnoexpvar -run '^TestPromNoExpvarOmitsDebugVarsHandler$$' ./prometheus/
 
 .PHONY: parity-deps
 parity-deps:
