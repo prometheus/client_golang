@@ -11,6 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !promnoexpvar
+
 package prometheus
 
 import (
@@ -24,6 +26,9 @@ type expvarCollector struct {
 
 // NewExpvarCollector is the obsolete version of collectors.NewExpvarCollector.
 // See there for documentation.
+//
+// It is omitted when building with the promnoexpvar build tag, see the package
+// documentation.
 //
 // Deprecated: Use collectors.NewExpvarCollector instead.
 func NewExpvarCollector(exports map[string]*Desc) Collector {

@@ -207,4 +207,19 @@
 //
 // More ways of exposing metrics can easily be added by following the approaches
 // of the existing implementations.
+//
+// # Omitting the expvar Package
+//
+// NewExpvarCollector and collectors.NewExpvarCollector use the standard expvar
+// package. Importing expvar registers a handler for /debug/vars on
+// http.DefaultServeMux, which serves the command line and memory statistics of
+// the program. As a result, importing this package adds that handler to any
+// server that uses http.DefaultServeMux.
+//
+// Programs that do not want this can build with the promnoexpvar build tag:
+//
+//	go build -tags promnoexpvar
+//
+// The tag omits NewExpvarCollector and collectors.NewExpvarCollector, so that
+// the expvar package is not imported. Without the tag, nothing changes.
 package prometheus
