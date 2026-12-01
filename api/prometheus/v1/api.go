@@ -257,6 +257,13 @@ type RuleGroup struct {
 	File     string  `json:"file"`
 	Interval float64 `json:"interval"`
 	Rules    Rules   `json:"rules"`
+	// Limit is the group's alert and series limit. 0 means no limit, or
+	// that the server did not report one.
+	Limit int `json:"limit"`
+	// EvaluationTime is the duration of the group's last evaluation in seconds.
+	EvaluationTime float64 `json:"evaluationTime"`
+	// LastEvaluation is the start time of the group's last evaluation.
+	LastEvaluation time.Time `json:"lastEvaluation"`
 }
 
 // Recording and alerting rules are stored in the same slice to preserve the order
@@ -279,6 +286,7 @@ type AlertingRule struct {
 	Name           string         `json:"name"`
 	Query          string         `json:"query"`
 	Duration       float64        `json:"duration"`
+	KeepFiringFor  float64        `json:"keepFiringFor"`
 	Labels         model.LabelSet `json:"labels"`
 	Annotations    model.LabelSet `json:"annotations"`
 	Alerts         []*Alert       `json:"alerts"`
@@ -307,12 +315,17 @@ type Alert struct {
 	Labels      model.LabelSet
 	State       AlertState
 	Value       string
+	// KeepFiringSince is the time the alert's condition stopped being met
+	// while keep_firing_for keeps it firing. It is zero otherwise.
+	KeepFiringSince time.Time `json:"keepFiringSince,omitzero"`
 }
 
 // TargetsResult contains the result from querying the targets endpoint.
 type TargetsResult struct {
 	Active  []ActiveTarget  `json:"activeTargets"`
 	Dropped []DroppedTarget `json:"droppedTargets"`
+	// DroppedTargetCounts is the number of dropped targets per scrape pool.
+	DroppedTargetCounts map[string]int `json:"droppedTargetCounts"`
 }
 
 // ActiveTarget models an active Prometheus scrape target.
@@ -326,11 +339,16 @@ type ActiveTarget struct {
 	LastScrape         time.Time         `json:"lastScrape"`
 	LastScrapeDuration float64           `json:"lastScrapeDuration"`
 	Health             HealthStatus      `json:"health"`
+	// ScrapeInterval and ScrapeTimeout are the target's effective scrape
+	// settings, formatted as Prometheus durations (for example "15s").
+	ScrapeInterval string `json:"scrapeInterval"`
+	ScrapeTimeout  string `json:"scrapeTimeout"`
 }
 
 // DroppedTarget models a dropped Prometheus scrape target.
 type DroppedTarget struct {
 	DiscoveredLabels map[string]string `json:"discoveredLabels"`
+	ScrapePool       string            `json:"scrapePool"`
 }
 
 // MetricMetadata models the metadata of a metric with its scrape target and name.
@@ -445,21 +463,20 @@ type Stat struct {
 	Value uint64 `json:"value"`
 }
 
+type ruleGroupInternal RuleGroup
+
 func (rg *RuleGroup) UnmarshalJSON(b []byte) error {
+	// All fields except Rules decode directly into rg. Rules is shadowed by
+	// the outer field and decoded below, since each rule's Go type depends
+	// on its "type" field.
 	v := struct {
-		Name     string              `json:"name"`
-		File     string              `json:"file"`
-		Interval float64             `json:"interval"`
-		Rules    []gojson.RawMessage `json:"rules"`
-	}{}
+		*ruleGroupInternal
+		Rules []gojson.RawMessage `json:"rules"`
+	}{ruleGroupInternal: (*ruleGroupInternal)(rg)}
 
 	if err := gojson.Unmarshal(b, &v); err != nil {
 		return err
 	}
-
-	rg.Name = v.Name
-	rg.File = v.File
-	rg.Interval = v.Interval
 
 	for _, rule := range v.Rules {
 		ruleType, err := unmarshalRuleType(rule)
