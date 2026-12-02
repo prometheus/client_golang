@@ -18,6 +18,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"sort"
 	"strings"
@@ -347,6 +348,36 @@ func TestInstrumentRoundTripperDynamicLabelUsesOutgoingRequest(t *testing.T) {
 				t.Errorf("resolver received request %p, want outgoing request %p", resolvedRequest, request)
 			}
 		})
+	}
+}
+
+func TestInstrumentRoundTripperEmptyMethodIsGet(t *testing.T) {
+	// For client requests, net/http documents an empty Method as GET.
+	next := RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+
+	counter := prometheus.NewCounterVec(
+		prometheus.CounterOpts{Name: "requests_total", Help: "Test counter."},
+		[]string{"method"},
+	)
+	client := &http.Client{Transport: InstrumentRoundTripperCounter(counter, next)}
+
+	u, err := url.Parse("http://example.test/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(&http.Request{URL: u, Header: http.Header{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if got := testutil.ToFloat64(counter.WithLabelValues("get")); got != 1 {
+		t.Errorf("got %v requests counted as get, want 1", got)
+	}
+	if got := testutil.ToFloat64(counter.WithLabelValues("unknown")); got != 0 {
+		t.Errorf("got %v requests counted as unknown, want 0", got)
 	}
 }
 
