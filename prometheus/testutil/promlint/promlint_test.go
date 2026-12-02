@@ -689,6 +689,41 @@ func TestLintMetricTypeInName(t *testing.T) {
 	runTests(t, tests)
 }
 
+func TestLintUTF8Names(t *testing.T) {
+	tests := []test{
+		{
+			name: "quoted metric name",
+			in: `
+# HELP "http.requests" Test metric.
+# TYPE "http.requests" counter
+{"http.requests"} 10
+`,
+			problems: []promlint.Problem{
+				{
+					Metric: "http.requests",
+					Text:   `counter metrics should have "_total" suffix`,
+				},
+			},
+		},
+		{
+			name: "quoted label name",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{"http.method"="GET"} 10
+http_requests_total{"http.method"="GET"} 11
+`,
+			problems: []promlint.Problem{
+				{
+					Metric: "http_requests_total",
+					Text:   "metric not unique",
+				},
+			},
+		},
+	}
+	runTests(t, tests)
+}
+
 func TestLintReservedChars(t *testing.T) {
 	tests := []test{
 		{
