@@ -449,8 +449,7 @@ func sanitizeMethod(m string, extraMethods ...string) string {
 	// See https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods for
 	// the methods chosen as default.
 	switch m {
-	// An empty method on a client request means GET, see http.Request.
-	case "GET", "get", "":
+	case "GET", "get":
 		return "get"
 	case "PUT", "put":
 		return "put"
