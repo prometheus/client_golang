@@ -46,7 +46,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/kylelemons/godebug/diff"
 	dto "github.com/prometheus/client_model/go"
@@ -237,18 +236,27 @@ func TransactionalGatherAndCompare(g prometheus.TransactionalGatherer, expected 
 	return compareMetricFamilies(got, wanted, metricNames...)
 }
 
-// GatherAndCompareStrict is GatherAndCompare with one addition: it returns an
-// error if a name in metricNames is not present in the gathered metrics.
-// Without this check, a typo in metricNames filters both sides to nothing and
-// GatherAndCompare passes without comparing anything.
+// GatherAndCompareStrict is GatherAndCompare that never silently drops
+// metrics. It differs from GatherAndCompare in two ways:
 //
-// Everything else behaves exactly like GatherAndCompare, including the
-// filtering of both the expected and the gathered metrics by metricNames.
-// An empty metricNames filters nothing, so every gathered metric is compared,
-// just like calling GatherAndCompare without names.
+//  1. If metricNames is non-empty, it selects which gathered metrics are
+//     compared, and every name in metricNames must be present in the gathered
+//     metrics, otherwise an error is returned. A typo in metricNames therefore
+//     fails loudly instead of filtering both sides to nothing and passing
+//     silently.
 //
-// See https://github.com/prometheus/client_golang/issues/1351.
-func GatherAndCompareStrict(g prometheus.Gatherer, expected io.Reader, metricNames ...string) error {
+//  2. expected is compared exactly as provided; it is never filtered by
+//     metricNames. Gathered metrics not listed in metricNames are ignored,
+//     but everything listed in expected must be matched.
+//
+// An empty (or nil) metricNames compares all gathered metrics.
+//
+// metricNames is a slice rather than a variadic parameter so that future
+// functional options can be added without a breaking change.
+//
+// See https://github.com/prometheus/client_golang/issues/1351 and
+// https://github.com/prometheus/client_golang/issues/1639.
+func GatherAndCompareStrict(g prometheus.Gatherer, expected io.Reader, metricNames []string) error {
 	got, err := g.Gather()
 	if err != nil {
 		return fmt.Errorf("gathering metrics failed: %w", err)
@@ -265,7 +273,6 @@ func GatherAndCompareStrict(g prometheus.Gatherer, expected io.Reader, metricNam
 
 	if len(metricNames) > 0 {
 		got = filterMetrics(got, metricNames)
-		wanted = filterMetrics(wanted, metricNames)
 	}
 	return compare(got, wanted)
 }
@@ -289,7 +296,7 @@ func requireMetricNamesPresent(got []*dto.MetricFamily, names []string) error {
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("metric(s) %s not present in the gathered metrics", strings.Join(missing, ", "))
+		return fmt.Errorf("metric(s) %q not present in the gathered metrics", missing)
 	}
 	return nil
 }
