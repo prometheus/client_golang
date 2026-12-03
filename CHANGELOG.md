@@ -7,6 +7,7 @@
 * [BUGFIX] prometheus: `DeletePartialMatch` on a curried vector now deletes only metrics that carry the curried label values. Before, it could also delete matching metrics with other values for the curried labels. #2202
 * [BUGFIX] prometheus: `MetricVec` no longer holds its lock while `Collect` sends metrics to `Gather`, so a slow or blocked `Metric.Write` during a scrape no longer blocks `WithLabelValues` and other calls on the vector. #2157
 * [BUGFIX] promlint: The duplicate metric check now also reports metrics whose labels are equal but listed in a different order, or differ only by labels with an empty value. #2233
+* [BUGFIX] promhttp: `InstrumentRoundTripperCounter` and `InstrumentRoundTripperDuration` now report a client request with an empty method as `get` in the `method` label. Before, it was reported as `unknown`. #2259
 
 ## 1.24.1 / 2026-07-23
 
