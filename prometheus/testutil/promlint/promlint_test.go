@@ -692,6 +692,16 @@ func TestLintMetricTypeInName(t *testing.T) {
 func TestLintUTF8Names(t *testing.T) {
 	tests := []test{
 		{
+			name: "quoted non-ASCII metric name and quoted label names",
+			in: `
+# HELP "café.requests_total" Test metric.
+# TYPE "café.requests_total" counter
+{"café.requests_total","http.method"="GET"} 10
+{"café.requests_total","http.method"="POST"} 11
+`,
+			problems: nil,
+		},
+		{
 			name: "quoted metric name",
 			in: `
 # HELP "http.requests" Test metric.

@@ -15,7 +15,6 @@
 package promlint
 
 import (
-	"errors"
 	"io"
 	"sort"
 
@@ -69,20 +68,13 @@ func (l *Linter) Lint() ([]Problem, error) {
 	var problems []Problem
 
 	if l.r != nil {
-		// Without NoEscaping the decoder only accepts legacy metric and label
-		// names and rejects quoted UTF-8 names.
-		d := expfmt.NewDecoder(l.r, expfmt.NewFormat(expfmt.TypeTextPlain).WithEscapingScheme(model.NoEscaping))
-
-		mf := &dto.MetricFamily{}
-		for {
-			if err := d.Decode(mf); err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-
-				return nil, err
-			}
-
+		// UTF8Validation accepts quoted UTF-8 metric and label names.
+		tp := expfmt.NewTextParser(model.UTF8Validation)
+		parsed, err := tp.TextToMetricFamilies(l.r)
+		if err != nil {
+			return nil, err
+		}
+		for _, mf := range parsed {
 			problems = append(problems, l.lint(mf)...)
 		}
 	}
