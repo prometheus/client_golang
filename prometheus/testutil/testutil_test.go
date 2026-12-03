@@ -402,7 +402,7 @@ func TestGatherAndCompareStrict(t *testing.T) {
 				# TYPE some_total counter
 				some_total{label1="value1"} 1
 			`,
-			metricNames:   []string{},
+			metricNames: []string{},
 			expectedError: ` # HELP some_other_total Another value that represents a counter.
  # TYPE some_other_total counter
 -some_other_total 1
