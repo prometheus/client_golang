@@ -14,10 +14,12 @@
 package prometheus
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -873,8 +875,9 @@ func (h *histogram) Write(out *dto.Metric) error {
 		zeroBucket := atomic.LoadUint64(&coldCounts.nativeHistogramZeroBucket)
 
 		his.ZeroCount = new(zeroBucket)
-		his.NegativeSpan, his.NegativeDelta = makeBuckets(&coldCounts.nativeHistogramBucketsNegative)
-		his.PositiveSpan, his.PositiveDelta = makeBuckets(&coldCounts.nativeHistogramBucketsPositive)
+		n := int(atomic.LoadUint32(&coldCounts.nativeHistogramBucketsNumber))
+		his.NegativeSpan, his.NegativeDelta = makeBuckets(&coldCounts.nativeHistogramBucketsNegative, n)
+		his.PositiveSpan, his.PositiveDelta = makeBuckets(&coldCounts.nativeHistogramBucketsPositive, n)
 
 		// Add a no-op span to a histogram without observations and with
 		// a zero threshold of zero. Otherwise, a native histogram would
@@ -1521,21 +1524,29 @@ func pickSchema(bucketFactor float64) int32 {
 	}
 }
 
-func makeBuckets(buckets *sync.Map) ([]*dto.BucketSpan, []int64) {
-	var ii []int
-	buckets.Range(func(k, _ any) bool {
-		ii = append(ii, k.(int))
+// makeBuckets returns the spans and deltas of buckets. sizeHint is the number
+// of buckets to make room for, as the histogram counts them for both signs.
+func makeBuckets(buckets *sync.Map, sizeHint int) ([]*dto.BucketSpan, []int64) {
+	type bucket struct {
+		index int
+		count int64
+	}
+	var bb []bucket
+	buckets.Range(func(k, v any) bool {
+		if bb == nil {
+			bb = make([]bucket, 0, sizeHint)
+		}
+		bb = append(bb, bucket{k.(int), atomic.LoadInt64(v.(*int64))})
 		return true
 	})
-	sort.Ints(ii)
-
-	if len(ii) == 0 {
+	if len(bb) == 0 {
 		return nil, nil
 	}
+	slices.SortFunc(bb, func(a, b bucket) int { return cmp.Compare(a.index, b.index) })
 
 	var (
 		spans     []*dto.BucketSpan
-		deltas    []int64
+		deltas    = make([]int64, 0, len(bb))
 		prevCount int64
 		nextI     int
 	)
@@ -1546,9 +1557,8 @@ func makeBuckets(buckets *sync.Map) ([]*dto.BucketSpan, []int64) {
 		prevCount = count
 	}
 
-	for n, i := range ii {
-		v, _ := buckets.Load(i)
-		count := atomic.LoadInt64(v.(*int64))
+	for n, bkt := range bb {
+		i, count := bkt.index, bkt.count
 		// Multiple spans with only small gaps in between are probably
 		// encoded more efficiently as one larger span with a few empty
 		// buckets. Needs some research to find the sweet spot. For now,
