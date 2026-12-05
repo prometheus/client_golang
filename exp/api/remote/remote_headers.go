@@ -290,7 +290,7 @@ type WriteResponseStats struct {
 	// confirmed means we can trust those statistics from the point of view
 	// of the PRW 2.0 spec. When parsed from headers, it means we got at least one
 	// response header from the Receiver to confirm those numbers, meaning it must
-	// be at least a 2.0 Receiver. See parseWriteResponseStats for details.
+	// be at least a 2.0 Receiver. See ParseWriteResponseStats for details.
 	confirmed bool
 }
 
@@ -334,7 +334,7 @@ func (s *WriteResponseStats) Add(rs WriteResponseStats) {
 	s.Exemplars += rs.Exemplars
 }
 
-// parseWriteResponseStats returns WriteResponseStats parsed from the response headers.
+// ParseWriteResponseStats returns WriteResponseStats parsed from the response headers.
 //
 // As per 2.0 spec, missing header means 0. However, abrupt HTTP errors, 202 Accepted responses,
 // 1.0 Receivers, or buggy 2.0 Receivers might result in no response headers specified and that
@@ -342,7 +342,7 @@ func (s *WriteResponseStats) Add(rs WriteResponseStats) {
 // s.confirmed = true only when seeing at least one valid response header.
 //
 // Error is returned when any of the headers fails to parse as int or has a negative count.
-func parseWriteResponseStats(r *http.Response) (s WriteResponseStats, err error) {
+func ParseWriteResponseStats(r *http.Response) (s WriteResponseStats, err error) {
 	var (
 		errs []error
 		h    = r.Header
