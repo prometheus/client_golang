@@ -1181,22 +1181,14 @@ func formatDuration(d time.Duration) string {
 }
 
 var (
-	// MinTime is the earliest timestamp the Prometheus HTTP API can represent
-	// without overflow when round-tripped through formatTime. Use it instead
-	// of model.Earliest.Time(), which loses precision here: model.Earliest is
-	// math.MinInt64 and does not fit exactly in the float64 that formatTime
-	// serializes to, silently dropping sub-second precision. It mirrors
-	// Prometheus server's own v1.MinTime.
+	// MinTime mirrors Prometheus server's v1.MinTime.
 	MinTime = time.Unix(math.MinInt64/1000+62135596801, 0).UTC()
-	// MaxTime is the counterpart of MinTime for the latest representable
-	// timestamp. It mirrors Prometheus server's own v1.MaxTime.
+	// MaxTime mirrors Prometheus server's v1.MaxTime.
 	MaxTime = time.Unix(math.MaxInt64/1000-62135596801, 999999999).UTC()
 )
 
-// formatTime formats t the way the Prometheus HTTP API expects: a decimal
-// Unix timestamp in seconds. Timestamps outside [MinTime, MaxTime] are
-// clamped to that boundary first, because formatTime's float64 conversion
-// loses precision for values as extreme as model.Earliest/model.Latest.
+// formatTime clamps to [MinTime, MaxTime] first: model.Earliest/model.Latest
+// otherwise overflow formatTime's float64 precision (#951).
 func formatTime(t time.Time) string {
 	switch {
 	case t.Before(MinTime):
