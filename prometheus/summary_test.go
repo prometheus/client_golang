@@ -104,6 +104,46 @@ func TestSummaryVecWithQuantileLabel(t *testing.T) {
 	}, []string{"quantile"})
 }
 
+func TestSummaryObjectivesRange(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		quantile  float64
+		wantPanic bool
+	}{
+		{name: "zero", quantile: 0},
+		{name: "one", quantile: 1},
+		{name: "above one", quantile: 1.5, wantPanic: true},
+		{name: "negative", quantile: -0.1, wantPanic: true},
+		{name: "NaN", quantile: math.NaN(), wantPanic: true},
+	} {
+		opts := SummaryOpts{
+			Name:       "test_summary",
+			Help:       "less",
+			Objectives: map[float64]float64{tc.quantile: 0.01},
+		}
+		for _, constructor := range []struct {
+			name string
+			fn   func()
+		}{
+			{name: "Summary", fn: func() { NewSummary(opts) }},
+			{name: "SummaryVec", fn: func() { NewSummaryVec(opts, []string{"label"}) }},
+		} {
+			t.Run(tc.name+"/"+constructor.name, func(t *testing.T) {
+				defer func() {
+					r := recover()
+					if tc.wantPanic && r == nil {
+						t.Error("Expected a panic for an objective quantile out of range.")
+					}
+					if !tc.wantPanic && r != nil {
+						t.Errorf("unexpected panic: %v", r)
+					}
+				}()
+				constructor.fn()
+			})
+		}
+	}
+}
+
 func benchmarkSummaryObserve(w int, b *testing.B) {
 	b.StopTimer()
 
