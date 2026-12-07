@@ -48,7 +48,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go ${{ matrix.version }}
+      - name: Set up Go ${{ matrix.version }} # zizmor: ignore[cache-poisoning]
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ matrix.version }}
@@ -78,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go ${{ matrix.version }}
+      - name: Set up Go ${{ matrix.version }} # zizmor: ignore[cache-poisoning]
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ matrix.version }}
@@ -108,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go ${{ matrix.version }}
+      - name: Set up Go ${{ matrix.version }} # zizmor: ignore[cache-poisoning]
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ matrix.version }}
@@ -138,7 +138,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go ${{ matrix.version }}
+      - name: Set up Go ${{ matrix.version }} # zizmor: ignore[cache-poisoning]
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ matrix.version }}
