@@ -1846,6 +1846,80 @@ func BenchmarkGatherersGather(b *testing.B) {
 	}
 }
 
+// freshDescCollector emits one const gauge per value on every Collect, each
+// with a Desc created during that Collect, like exporters that build their
+// Descs on the fly. It is an unchecked collector, so Describe sends nothing.
+type freshDescCollector struct {
+	values []string
+}
+
+func (c *freshDescCollector) Describe(chan<- *prometheus.Desc) {}
+
+func (c *freshDescCollector) Collect(ch chan<- prometheus.Metric) {
+	for _, v := range c.values {
+		desc := prometheus.NewDesc(
+			"benchmark_gauge", "A const gauge to benchmark Gather.",
+			[]string{"instance"}, prometheus.Labels{"mode": "idle"},
+		)
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1, v)
+	}
+}
+
+// BenchmarkRegistryGatherWrapped measures Registry.Gather of 1000 metrics
+// registered directly, through WrapRegistererWith, and through
+// WrapRegistererWithPrefix around WrapRegistererWith, once for a MetricVec,
+// whose children share one Desc, and once for a collector that creates a new
+// Desc per metric.
+func BenchmarkRegistryGatherWrapped(b *testing.B) {
+	values := make([]string, 1000)
+	for i := range values {
+		values[i] = strconv.Itoa(i)
+	}
+	for _, c := range []struct {
+		name         string
+		newCollector func() prometheus.Collector
+	}{
+		{"vec", func() prometheus.Collector {
+			cv := prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "benchmark_counter_total",
+				Help: "A counter to benchmark Gather.",
+			}, []string{"instance"})
+			for _, v := range values {
+				cv.WithLabelValues(v).Inc()
+			}
+			return cv
+		}},
+		{"fresh_desc", func() prometheus.Collector {
+			return &freshDescCollector{values: values}
+		}},
+	} {
+		for _, wrap := range []struct {
+			name string
+			wrap func(prometheus.Registerer) prometheus.Registerer
+		}{
+			{"none", func(r prometheus.Registerer) prometheus.Registerer { return r }},
+			{"labels", func(r prometheus.Registerer) prometheus.Registerer {
+				return prometheus.WrapRegistererWith(prometheus.Labels{"tenant": "a"}, r)
+			}},
+			{"nested", func(r prometheus.Registerer) prometheus.Registerer {
+				return prometheus.WrapRegistererWithPrefix("app_", prometheus.WrapRegistererWith(prometheus.Labels{"tenant": "a"}, r))
+			}},
+		} {
+			b.Run(fmt.Sprintf("%s/wrap=%s", c.name, wrap.name), func(b *testing.B) {
+				reg := prometheus.NewRegistry()
+				wrap.wrap(reg).MustRegister(c.newCollector())
+
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := reg.Gather(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestGatherReturnsDistinctMetrics checks that Gather hands out a separate
 // dto.Metric per metric, so changing one doesn't change another or a later
 // Gather.
