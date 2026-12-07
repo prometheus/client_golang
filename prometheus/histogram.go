@@ -37,12 +37,6 @@ const (
 // nativeHistogramBounds for the frac of observed values. Only relevant for
 // schema > 0. The position in the slice is the schema. (0 is never used, just
 // here for convenience of using the schema directly as the index.)
-//
-// TODO(beorn7): Currently, we do a binary search into these slices. There are
-// ways to turn it into a small number of simple array lookups. It probably only
-// matters for schema 5 and beyond, but should be investigated. See this comment
-// as a starting point:
-// https://github.com/open-telemetry/opentelemetry-specification/issues/1776#issuecomment-870164310
 var nativeHistogramBounds = [][]float64{
 	// Schema "0":
 	{0.5},
@@ -674,51 +668,97 @@ func (hc *histogramCounts) observe(v float64, bucket int, doSparse bool) {
 	}
 	atomicAddFloat(&hc.sumBits, v)
 	if doSparse && !math.IsNaN(v) {
-		var (
-			key                  int
-			schema               = atomic.LoadInt32(&hc.nativeHistogramSchema)
-			zeroThreshold        = math.Float64frombits(atomic.LoadUint64(&hc.nativeHistogramZeroThresholdBits))
-			bucketCreated, isInf bool
-		)
-		if math.IsInf(v, 0) {
-			// Pretend v is MaxFloat64 but later increment key by one.
-			if math.IsInf(v, +1) {
-				v = math.MaxFloat64
-			} else {
-				v = -math.MaxFloat64
-			}
-			isInf = true
-		}
-		frac, exp := math.Frexp(math.Abs(v))
-		if schema > 0 {
-			bounds := nativeHistogramBounds[schema]
-			key = sort.SearchFloat64s(bounds, frac) + (exp-1)*len(bounds)
-		} else {
-			key = exp
-			if frac == 0.5 {
-				key--
-			}
-			offset := (1 << -schema) - 1
-			key = (key + offset) >> -schema
-		}
-		if isInf {
-			key++
-		}
-		switch {
-		case v > zeroThreshold:
-			bucketCreated = addToBucket(&hc.nativeHistogramBucketsPositive, key, 1)
-		case v < -zeroThreshold:
-			bucketCreated = addToBucket(&hc.nativeHistogramBucketsNegative, key, 1)
-		default:
+		vAbs := math.Abs(v)
+		zeroThreshold := math.Float64frombits(atomic.LoadUint64(&hc.nativeHistogramZeroThresholdBits))
+		if vAbs <= zeroThreshold {
 			atomic.AddUint64(&hc.nativeHistogramZeroBucket, 1)
-		}
-		if bucketCreated {
-			atomic.AddUint32(&hc.nativeHistogramBucketsNumber, 1)
+		} else {
+			schema := atomic.LoadInt32(&hc.nativeHistogramSchema)
+			bits := math.Float64bits(vAbs)
+			biasedExp := int(bits >> 52)
+			var key int
+			if schema > 0 && uint(biasedExp-1) < 0x7fe {
+				key = findPositiveSchemaBucketKey(bits&((uint64(1)<<52)-1), biasedExp-1022, schema)
+			} else {
+				key = nativeHistogramBucketKeySlow(vAbs, bits, biasedExp, schema)
+			}
+			var bucketCreated bool
+			if math.Signbit(v) {
+				bucketCreated = addToBucket(&hc.nativeHistogramBucketsNegative, key, 1)
+			} else {
+				bucketCreated = addToBucket(&hc.nativeHistogramBucketsPositive, key, 1)
+			}
+			if bucketCreated {
+				atomic.AddUint32(&hc.nativeHistogramBucketsNumber, 1)
+			}
 		}
 	}
 	// Increment count last as we take it as a signal that the observation
 	// is complete.
 	atomic.AddUint64(&hc.count, 1)
+}
+
+// nativeHistogramBoundsLUT maps the top (schema + 1) mantissa bits of a
+// normalized fraction in [0.5, 1.0) to its starting index in
+// nativeHistogramBounds[schema]. Because each linear interval has width
+// 2^(-(schema+2)) and the maximum slope of 2^schema * log2(frac) on [0.5, 1.0)
+// is 1 / (2 * ln(2)) < 0.73 < 1, at most one bucket boundary falls inside any
+// interval, so a lookup needs one table read and at most one comparison.
+var nativeHistogramBoundsLUT [nativeHistogramSchemaMaximum + 1][]uint16
+
+func init() {
+	for schema := 1; schema <= nativeHistogramSchemaMaximum; schema++ {
+		bounds := nativeHistogramBounds[schema]
+		bins := 1 << (schema + 1)
+		lut := make([]uint16, bins)
+		shift := uint(51 - schema)
+		for i := range bins {
+			loFrac := math.Float64frombits(uint64(0x3fe)<<52 | (uint64(i) << shift))
+			lut[i] = uint16(sort.SearchFloat64s(bounds, loFrac))
+		}
+		nativeHistogramBoundsLUT[schema] = lut
+	}
+}
+
+func findPositiveSchemaBucketKey(fracBits uint64, exp int, schema int32) int {
+	bounds := nativeHistogramBounds[schema]
+	idx := int(nativeHistogramBoundsLUT[schema][fracBits>>uint(51-schema)])
+	if idx < len(bounds) && bounds[idx] < math.Float64frombits(uint64(0x3fe)<<52|fracBits) {
+		idx++
+	}
+	return idx + ((exp - 1) << schema)
+}
+
+func nativeHistogramBucketKeySlow(vAbs float64, bits uint64, biasedExp int, schema int32) int {
+	const mantissaMask = (uint64(1) << 52) - 1
+	if biasedExp == 0x7ff {
+		// ±Inf maps to the bucket immediately above math.MaxFloat64.
+		if schema > 0 {
+			return (1024 << schema) + 1
+		}
+		return (1024 >> -schema) + 1
+	}
+	var (
+		fracBits uint64
+		exp      int
+	)
+	if biasedExp > 0 {
+		fracBits = bits & mantissaMask
+		exp = biasedExp - 1022
+	} else {
+		var frac float64
+		frac, exp = math.Frexp(vAbs)
+		fracBits = math.Float64bits(frac) & mantissaMask
+	}
+	if schema > 0 {
+		return findPositiveSchemaBucketKey(fracBits, exp, schema)
+	}
+	key := exp
+	if fracBits == 0 {
+		key--
+	}
+	offset := (1 << -schema) - 1
+	return (key + offset) >> -schema
 }
 
 type histogram struct {

@@ -127,6 +127,48 @@ func BenchmarkHistogramWrite8(b *testing.B) {
 	benchmarkHistogramWrite(8, b)
 }
 
+func BenchmarkNativeHistogramObserve(b *testing.B) {
+	rng := rand.New(rand.NewSource(42))
+	inputs := make([]float64, 1024)
+	for i := range inputs {
+		inputs[i] = math.Ldexp(0.5+rng.Float64()*0.5, rng.Intn(16)-8)
+	}
+	zeroInputs := make([]float64, 1024)
+	for _, tc := range []struct {
+		name       string
+		factor     float64
+		wantSchema int32
+		vals       []float64
+	}{
+		{name: "schema=1", factor: 1.5, wantSchema: 1, vals: inputs},
+		{name: "schema=3", factor: 1.1, wantSchema: 3, vals: inputs},
+		{name: "schema=5", factor: 1.025, wantSchema: 5, vals: inputs},
+		{name: "schema=8", factor: 1.002, wantSchema: 8, vals: inputs},
+		{name: "zero", factor: 1.002, wantSchema: 8, vals: zeroInputs},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			his := NewHistogram(HistogramOpts{
+				Name:                        "bench_native_histogram",
+				Help:                        "Benchmark native histogram observe.",
+				NativeHistogramBucketFactor: tc.factor,
+			}).(*histogram)
+			if got := his.nativeHistogramSchema; got != tc.wantSchema {
+				b.Fatalf("got schema %d, want %d", got, tc.wantSchema)
+			}
+			// Warm up buckets so sync.Map stays on its lock-free read path.
+			for _, v := range tc.vals {
+				his.Observe(v)
+			}
+			b.ResetTimer()
+			var i int
+			for b.Loop() {
+				his.Observe(tc.vals[i&1023])
+				i++
+			}
+		})
+	}
+}
+
 func TestHistogramNonMonotonicBuckets(t *testing.T) {
 	testCases := map[string][]float64{
 		"not strictly monotonic":  {1, 2, 2, 3},
@@ -1601,6 +1643,164 @@ func TestFindBucket(t *testing.T) {
 		if result != tt.expected {
 			t.Errorf("findBucket(%v) = %d; expected %d", tt.v, result, tt.expected)
 		}
+	}
+}
+
+func TestNativeHistogramBucketKeyParity(t *testing.T) {
+	refKey := func(vAbs float64, schema int32) int {
+		isInf := false
+		if math.IsInf(vAbs, +1) {
+			vAbs = math.MaxFloat64
+			isInf = true
+		}
+		frac, exp := math.Frexp(vAbs)
+		var key int
+		if schema > 0 {
+			bounds := nativeHistogramBounds[schema]
+			key = sort.SearchFloat64s(bounds, frac) + (exp-1)*len(bounds)
+		} else {
+			key = exp
+			if frac == 0.5 {
+				key--
+			}
+			offset := (1 << -schema) - 1
+			key = (key + offset) >> -schema
+		}
+		if isInf {
+			key++
+		}
+		return key
+	}
+
+	// Verify the invariant that each LUT bin spans at most one bucket boundary.
+	for schema := 1; schema <= nativeHistogramSchemaMaximum; schema++ {
+		bounds := nativeHistogramBounds[schema]
+		bins := 1 << (schema + 1)
+		shift := uint(51 - schema)
+		for i := range bins {
+			loFrac := math.Float64frombits(uint64(0x3fe)<<52 | (uint64(i) << shift))
+			hiFrac := math.Float64frombits(uint64(0x3fe)<<52 | (((uint64(i) + 1) << shift) - 1))
+			loIdx := sort.SearchFloat64s(bounds, loFrac)
+			hiIdx := sort.SearchFloat64s(bounds, hiFrac)
+			if hiIdx-loIdx > 1 {
+				t.Fatalf("schema %d bin %d spans multiple bounds (%d -> %d)", schema, i, loIdx, hiIdx)
+			}
+		}
+	}
+
+	keyFor := func(vAbs float64, schema int32) int {
+		bits := math.Float64bits(vAbs)
+		biasedExp := int(bits >> 52)
+		if schema > 0 && uint(biasedExp-1) < 0x7fe {
+			return findPositiveSchemaBucketKey(bits&((uint64(1)<<52)-1), biasedExp-1022, schema)
+		}
+		return nativeHistogramBucketKeySlow(vAbs, bits, biasedExp, schema)
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	for schema := int32(nativeHistogramSchemaMinimum); schema <= nativeHistogramSchemaMaximum; schema++ {
+		check := func(v float64) {
+			if math.IsNaN(v) || v == 0 {
+				return
+			}
+			vAbs := math.Abs(v)
+			if got, want := keyFor(vAbs, schema), refKey(vAbs, schema); got != want {
+				t.Fatalf("schema=%d v=%g (%#x): got key %d, want %d", schema, vAbs, math.Float64bits(vAbs), got, want)
+			}
+		}
+
+		// Extreme normal, subnormal, and infinite values.
+		for _, v := range []float64{
+			math.SmallestNonzeroFloat64,
+			math.Nextafter(math.SmallestNonzeroFloat64, 1),
+			math.Ldexp(0.75, -1050),
+			math.Nextafter(math.Ldexp(1.0, -1022), 0),
+			math.Ldexp(1.0, -1022),
+			math.Ldexp(0.5, -127),
+			0.5,
+			math.Nextafter(0.5, 1),
+			1.0,
+			math.MaxFloat64,
+			math.Inf(1),
+		} {
+			check(v)
+		}
+
+		if schema > 0 {
+			for _, b := range nativeHistogramBounds[schema] {
+				for _, exp := range []int{-1050, -1020, -127, 0, 1, 10, 1023} {
+					base := math.Ldexp(b, exp)
+					for delta := -3; delta <= 3; delta++ {
+						x := base
+						for range int(math.Abs(float64(delta))) {
+							if delta < 0 {
+								x = math.Nextafter(x, 0)
+							} else {
+								x = math.Nextafter(x, math.Inf(1))
+							}
+						}
+						check(x)
+					}
+				}
+			}
+		}
+
+		for range 10000 {
+			exp := rng.Intn(2047) - 1022 // spans normal range up to +1024
+			frac := 0.5 + rng.Float64()*0.5
+			if v := math.Ldexp(frac, exp); !math.IsInf(v, 0) {
+				check(v)
+			}
+		}
+	}
+
+	// Verify end-to-end Observe routing at schema 8 for zero, boundaries, subnormals, and ±Inf.
+	h := NewHistogram(HistogramOpts{
+		Name:                         "nh_schema8_observe_test",
+		Help:                         "Help.",
+		NativeHistogramBucketFactor:  1.002,
+		NativeHistogramZeroThreshold: NativeHistogramZeroThresholdZero,
+	}).(*histogram)
+	if h.nativeHistogramSchema != 8 {
+		t.Fatalf("expected schema 8, got %d", h.nativeHistogramSchema)
+	}
+	bound := nativeHistogramBounds[8][128]
+	subnormal := math.SmallestNonzeroFloat64
+	for _, v := range []float64{
+		0,
+		math.Copysign(0, -1),
+		subnormal,
+		-subnormal,
+		bound,
+		math.Nextafter(bound, 1),
+		-bound,
+		math.Inf(1),
+		math.Inf(-1),
+	} {
+		h.Observe(v)
+	}
+	hot := h.counts[atomic.LoadUint64(&h.countAndHotIdx)>>63]
+	if got := atomic.LoadUint64(&hot.nativeHistogramZeroBucket); got != 2 {
+		t.Fatalf("expected zero bucket count 2, got %d", got)
+	}
+	pos := syncMapToMap(&hot.nativeHistogramBucketsPositive)
+	neg := syncMapToMap(&hot.nativeHistogramBucketsNegative)
+	wantPos := map[int]int64{
+		refKey(subnormal, 8):                1,
+		refKey(bound, 8):                    1,
+		refKey(math.Nextafter(bound, 1), 8): 1,
+		refKey(math.Inf(1), 8):              1,
+	}
+	wantNeg := map[int]int64{
+		refKey(subnormal, 8):   1,
+		refKey(bound, 8):       1,
+		refKey(math.Inf(1), 8): 1,
+	}
+	if !reflect.DeepEqual(pos, wantPos) {
+		t.Fatalf("positive buckets mismatch: got %v, want %v", pos, wantPos)
+	}
+	if !reflect.DeepEqual(neg, wantNeg) {
+		t.Fatalf("negative buckets mismatch: got %v, want %v", neg, wantNeg)
 	}
 }
 
