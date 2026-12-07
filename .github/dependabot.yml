@@ -1,7 +1,6 @@
 ###
 # Avoid syncing from prometheus/prometheus: no_prometheus_repo_sync
 ###
-
 version: 2
 updates:
   - package-ecosystem: "gomod"
@@ -12,6 +11,8 @@ updates:
       - /api/prometheus/v1/paritytest
     schedule:
       interval: "monthly"
+    cooldown:
+      default-days: 7
     groups:
       aws:
         patterns:
@@ -32,6 +33,8 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    cooldown:
+      default-days: 7
     groups:
       promci:
         patterns:
@@ -47,3 +50,4 @@ updates:
       - .github/workflows/govulncheck.yml
       - .github/workflows/scorecards.yml
       - .github/workflows/stale.yml
+      - .github/workflows/zizmor.yml
