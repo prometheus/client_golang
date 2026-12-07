@@ -430,7 +430,7 @@ type writeStorage interface {
 	// except "Content-Type" header which is provided in separate, validated msgType and mode arguments.
 	//
 	// Other headers might be trimmed, depending on the configured middlewares
-	// e.g. a default SnappyMiddleware trims "Content-Encoding" and ensures that
+	// e.g. a default SnappyDecodeMiddleware trims "Content-Encoding" and ensures that
 	// encoded body bytes are already decompressed.
 	Store(req *http.Request, msgType WriteMessageType, mode WriteMode) (_ *WriteResponse, _ error)
 }
@@ -468,9 +468,9 @@ func WithWriteHandlerAcceptedModes(modes WriteModes) WriteHandlerOption {
 
 // WithWriteHandlerMiddlewares returns WriteHandlerOption that allows providing middlewares.
 // Multiple middlewares can be provided and will be applied in the order they are passed.
-// This option replaces the default middlewares (SnappyDecompressorMiddleware), so if
+// This option replaces the default middlewares (SnappyDecodeMiddleware), so if
 // you want to have handler that works with the default Remote Write 2.0 protocol,
-// SnappyDecompressorMiddleware (or any other decompression middleware) needs to be added explicitly.
+// SnappyDecodeMiddleware (or any other decompression middleware) needs to be added explicitly.
 func WithWriteHandlerMiddlewares(middlewares ...func(http.Handler) http.Handler) WriteHandlerOption {
 	return func(o *writeHandlerOpts) {
 		o.middlewares = middlewares
@@ -485,7 +485,7 @@ const maxDecodedSize = 32 * 1024 * 1024
 
 // SnappyDecodeMiddleware returns a middleware that checks if the request body is snappy-encoded and decompresses it.
 // If the request body is not snappy-encoded, it returns an error.
-// Used by default in NewHandler.
+// Used by default in NewWriteHandler.
 func SnappyDecodeMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
