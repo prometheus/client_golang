@@ -798,6 +798,9 @@ func BenchmarkGatherMetricVec(b *testing.B) {
 			reg := prometheus.NewRegistry()
 			reg.MustRegister(vec)
 
+			if _, err := reg.Gather(); err != nil {
+				b.Fatal(err)
+			}
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := reg.Gather(); err != nil {
@@ -1836,6 +1839,9 @@ func BenchmarkGatherersGather(b *testing.B) {
 			reg2.MustRegister(newConstMetricsCollector("benchmark_gauge_two", n/2))
 			gatherers := prometheus.Gatherers{reg1, reg2}
 
+			if _, err := gatherers.Gather(); err != nil {
+				b.Fatal(err)
+			}
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := gatherers.Gather(); err != nil {
