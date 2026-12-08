@@ -483,15 +483,30 @@ func WithWriteHandlerMiddlewares(middlewares ...func(http.Handler) http.Handler)
 // All usual payloads should be much smaller than this limit and pass without any problems.
 const maxDecodedSize = 32 * 1024 * 1024
 
+// parseContentEncodings parses RFC 9110 Section 8.4 Content-Encoding header
+// values into individual content-coding tokens, trimming optional whitespace
+// and ignoring empty list elements per RFC 9110 Section 5.6.1.2.
+func parseContentEncodings(values []string) []string {
+	var encodings []string
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			if enc := strings.Trim(part, " \t"); enc != "" {
+				encodings = append(encodings, enc)
+			}
+		}
+	}
+	return encodings
+}
+
 // SnappyDecodeMiddleware returns a middleware that checks if the request body is snappy-encoded and decompresses it.
 // If the request body is not snappy-encoded, it returns an error.
 // Used by default in NewHandler.
 func SnappyDecodeMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			enc := r.Header.Get("Content-Encoding")
-			if enc != "" && enc != string(SnappyBlockCompression) {
-				err := fmt.Errorf("%v encoding (compression) is not accepted by this server; only %v is acceptable", enc, SnappyBlockCompression)
+			encodings := parseContentEncodings(r.Header.Values("Content-Encoding"))
+			if len(encodings) > 1 || (len(encodings) == 1 && !strings.EqualFold(encodings[0], string(SnappyBlockCompression))) {
+				err := fmt.Errorf("%v encoding (compression) is not accepted by this server; only %v is acceptable", strings.Join(encodings, ", "), SnappyBlockCompression)
 				logger.Error("Error decoding remote write request", "err", err)
 				w.Header().Set("Accept-Encoding", string(SnappyBlockCompression))
 				http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
@@ -650,6 +665,7 @@ func (h *writeHandler) writeUnsupportedMediaType(w http.ResponseWriter, err erro
 
 func (h *writeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
