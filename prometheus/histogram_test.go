@@ -14,6 +14,7 @@
 package prometheus
 
 import (
+	"errors"
 	"math"
 	"math/rand"
 	"reflect"
@@ -149,6 +150,53 @@ func TestHistogramNonMonotonicBuckets(t *testing.T) {
 				Buckets: buckets,
 			})
 		}()
+	}
+}
+
+func TestHistogramWithBucketLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		create func()
+	}{
+		{
+			name: "Histogram with le in ConstLabels",
+			create: func() {
+				_ = NewHistogram(HistogramOpts{
+					Name:        "test_histogram",
+					Help:        "helpless",
+					ConstLabels: Labels{"le": "test"},
+				})
+			},
+		},
+		{
+			name: "HistogramVec with le as a variable label",
+			create: func() {
+				_ = NewHistogramVec(HistogramOpts{
+					Name: "test_histogram",
+					Help: "helpless",
+				}, []string{"le"})
+			},
+		},
+		{
+			name: "HistogramVec with le in ConstLabels",
+			create: func() {
+				_ = NewHistogramVec(HistogramOpts{
+					Name:        "test_histogram",
+					Help:        "helpless",
+					ConstLabels: Labels{"le": "test"},
+				}, []string{"code"})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				err, _ := recover().(error)
+				if !errors.Is(err, errBucketLabelNotAllowed) {
+					t.Errorf("got panic %v, want %v", err, errBucketLabelNotAllowed)
+				}
+			}()
+			tc.create()
+		})
 	}
 }
 

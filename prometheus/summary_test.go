@@ -14,6 +14,7 @@
 package prometheus
 
 import (
+	"errors"
 	"math"
 	"math/rand"
 	"sort"
@@ -80,28 +81,50 @@ func TestSummaryWithoutObjectives(t *testing.T) {
 }
 
 func TestSummaryWithQuantileLabel(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("Attempt to create Summary with 'quantile' label did not panic.")
-		}
-	}()
-	_ = NewSummary(SummaryOpts{
-		Name:        "test_summary",
-		Help:        "less",
-		ConstLabels: Labels{"quantile": "test"},
-	})
-}
-
-func TestSummaryVecWithQuantileLabel(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("Attempt to create SummaryVec with 'quantile' label did not panic.")
-		}
-	}()
-	_ = NewSummaryVec(SummaryOpts{
-		Name: "test_summary",
-		Help: "less",
-	}, []string{"quantile"})
+	for _, tc := range []struct {
+		name   string
+		create func()
+	}{
+		{
+			name: "Summary with quantile in ConstLabels",
+			create: func() {
+				_ = NewSummary(SummaryOpts{
+					Name:        "test_summary",
+					Help:        "less",
+					ConstLabels: Labels{"quantile": "test"},
+				})
+			},
+		},
+		{
+			name: "SummaryVec with quantile as a variable label",
+			create: func() {
+				_ = NewSummaryVec(SummaryOpts{
+					Name: "test_summary",
+					Help: "less",
+				}, []string{"quantile"})
+			},
+		},
+		{
+			name: "SummaryVec with quantile in ConstLabels",
+			create: func() {
+				_ = NewSummaryVec(SummaryOpts{
+					Name:        "test_summary",
+					Help:        "less",
+					ConstLabels: Labels{"quantile": "test"},
+				}, []string{"code"})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				err, _ := recover().(error)
+				if !errors.Is(err, errQuantileLabelNotAllowed) {
+					t.Errorf("got panic %v, want %v", err, errQuantileLabelNotAllowed)
+				}
+			}()
+			tc.create()
+		})
+	}
 }
 
 func TestSummaryObjectivesRange(t *testing.T) {

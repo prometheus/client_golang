@@ -393,6 +393,11 @@ type HistogramOpts struct {
 	// with the same fully-qualified name must have the same label names in
 	// their ConstLabels.
 	//
+	// Due to the way a Histogram is represented in the Prometheus text format
+	// and how it is handled by the Prometheus server internally, “le” is an
+	// illegal label name. Construction of a Histogram or HistogramVec will
+	// panic if this label name is used in ConstLabels.
+	//
 	// ConstLabels are only used rarely. In particular, do not use them to
 	// attach the same labels to all your metrics. Those use cases are
 	// better covered by target labels set by the scraping Prometheus
@@ -554,15 +559,8 @@ func newHistogram(desc *Desc, opts HistogramOpts, labelValues ...string) Histogr
 		panic(makeInconsistentCardinalityError(desc.fqName, desc.variableLabels.names, labelValues))
 	}
 
-	for _, n := range desc.variableLabels.names {
-		if n == bucketLabel {
-			panic(errBucketLabelNotAllowed)
-		}
-	}
-	for _, lp := range desc.constLabelPairs {
-		if lp.GetName() == bucketLabel {
-			panic(errBucketLabelNotAllowed)
-		}
+	if desc.hasLabelName(bucketLabel) {
+		panic(errBucketLabelNotAllowed)
 	}
 
 	if opts.now == nil {
@@ -1215,6 +1213,10 @@ type HistogramVec struct {
 
 // NewHistogramVec creates a new HistogramVec based on the provided HistogramOpts and
 // partitioned by the given label names.
+//
+// Due to the way a Histogram is represented in the Prometheus text format and
+// how it is handled by the Prometheus server internally, “le” is an illegal
+// label name. NewHistogramVec will panic if this label name is used.
 func NewHistogramVec(opts HistogramOpts, labelNames []string) *HistogramVec {
 	return V2.NewHistogramVec(HistogramVecOpts{
 		HistogramOpts:  opts,
@@ -1231,6 +1233,9 @@ func (v2) NewHistogramVec(opts HistogramVecOpts) *HistogramVec {
 		opts.ConstLabels,
 		WithUnit(opts.Unit),
 	)
+	if desc.hasLabelName(bucketLabel) {
+		panic(errBucketLabelNotAllowed)
+	}
 	return &HistogramVec{
 		MetricVec: V2.NewMetricVec(MetricVecOpts{
 			Desc: desc,
