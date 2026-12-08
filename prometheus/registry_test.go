@@ -2019,26 +2019,39 @@ func TestGatherChangingMetricCount(t *testing.T) {
 func TestGatherStartsBlockedCollectors(t *testing.T) {
 	for _, mode := range []string{"checked", "unchecked", "mixed"} {
 		t.Run(mode, func(t *testing.T) {
-			reg := prometheus.NewRegistry()
+			reg := prometheus.NewPedanticRegistry()
 			entered := make(chan struct{}, 2)
 			release := make(chan struct{})
 			defer close(release)
 			for i := range cap(entered) {
 				desc := prometheus.NewDesc(fmt.Sprintf("blocked_%d", i), "help", nil, nil)
+				written := make(chan struct{})
+				releaseWrite := make(chan struct{})
+				close(releaseWrite)
+				metric := &blockingWriteMetric{
+					desc:    prometheus.NewDesc(fmt.Sprintf("unregistered_blocked_%d", i), "help", nil, nil),
+					entered: written, enterOnce: &sync.Once{}, release: releaseWrite,
+				}
 				c := &customCollector{collectFunc: func(ch chan<- prometheus.Metric) {
 					entered <- struct{}{}
 					<-release
-					ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1)
+					ch <- metric
+					// Keep both channels open until Gather has received each metric.
+					<-written
 				}}
 				if mode == "checked" || mode == "mixed" && i == 0 {
 					c.desc = desc
 				}
 				reg.MustRegister(c)
 			}
-			done := make(chan error, 1)
+			type gatherResult struct {
+				mfs []*dto.MetricFamily
+				err error
+			}
+			done := make(chan gatherResult, 1)
 			go func() {
-				_, err := reg.Gather()
-				done <- err
+				mfs, err := reg.Gather()
+				done <- gatherResult{mfs, err}
 			}()
 			for range cap(entered) {
 				select {
@@ -2052,9 +2065,28 @@ func TestGatherStartsBlockedCollectors(t *testing.T) {
 				release <- struct{}{}
 			}
 			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err)
+			case res := <-done:
+				if mode == "unchecked" {
+					if res.err != nil {
+						t.Fatal(res.err)
+					}
+				} else if res.err == nil || !strings.Contains(res.err.Error(), "unregistered descriptor") {
+					t.Fatalf("expected unregistered descriptor error, got %v", res.err)
+				}
+				want := cap(entered)
+				switch mode {
+				case "checked":
+					want = 0
+				case "mixed":
+					want--
+				}
+				if len(res.mfs) != want {
+					t.Fatalf("got %d metric families, want %d", len(res.mfs), want)
+				}
+				for _, mf := range res.mfs {
+					if len(mf.Metric) != 1 || mf.Metric[0].GetGauge().GetValue() != 1 {
+						t.Fatalf("unexpected metrics: %v", mf)
+					}
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("Gather did not finish after releasing collectors")
