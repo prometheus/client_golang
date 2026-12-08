@@ -545,8 +545,8 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 	defer xxhashPool.Put(xxh)
 
 	var (
-		checkedMetricChan   = make(chan Metric, capMetricChan)
-		uncheckedMetricChan = make(chan Metric, capMetricChan)
+		checkedMetricChan   chan Metric
+		uncheckedMetricChan chan Metric
 		lastMetricCount     = int(r.lastMetricCount.Load())
 		metricHashes        = getMetricHashes(lastMetricCount)
 		metrics             = metricAllocator{expected: lastMetricCount}
@@ -557,8 +557,21 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 
 	goroutineBudget := len(r.collectorsByID) + len(r.uncheckedCollectors)
 	metricFamiliesByName := make(map[string]*dto.MetricFamily, len(r.dimHashesByName))
-	checkedCollectors := make(chan Collector, len(r.collectorsByID))
-	uncheckedCollectors := make(chan Collector, len(r.uncheckedCollectors))
+	// A single metric channel can be drained directly with a smaller buffer.
+	// Keep the full buffer size when selecting between both channels.
+	bufferSize := capMetricChan
+	if len(r.collectorsByID) == 0 || len(r.uncheckedCollectors) == 0 {
+		bufferSize = capMetricChan / 2
+	}
+	var checkedCollectors, uncheckedCollectors chan Collector
+	if len(r.collectorsByID) > 0 {
+		checkedMetricChan = make(chan Metric, bufferSize)
+		checkedCollectors = make(chan Collector, len(r.collectorsByID))
+	}
+	if len(r.uncheckedCollectors) > 0 {
+		uncheckedMetricChan = make(chan Metric, bufferSize)
+		uncheckedCollectors = make(chan Collector, len(r.uncheckedCollectors))
+	}
 	for _, collector := range r.collectorsByID {
 		checkedCollectors <- collector
 	}
@@ -601,100 +614,95 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 	// are collected.
 	go func() {
 		wg.Wait()
-		close(checkedMetricChan)
-		close(uncheckedMetricChan)
-	}()
-
-	// Drain checkedMetricChan and uncheckedMetricChan in case of premature return.
-	defer func() {
 		if checkedMetricChan != nil {
-			for range checkedMetricChan {
-				continue
-			}
+			close(checkedMetricChan)
 		}
 		if uncheckedMetricChan != nil {
-			for range uncheckedMetricChan {
-				continue
-			}
+			close(uncheckedMetricChan)
 		}
 	}()
 
-	// Copy the channel references so we can nil them out later to remove
-	// them from the select statements below.
+	// Copy the channel references so we can nil them out after draining.
 	cmc := checkedMetricChan
 	umc := uncheckedMetricChan
 
-	for {
+	// Drain both channels together on premature return. Waiting for one channel
+	// to close first could block collectors that are still sending to the other.
+	defer func() {
+		for cmc != nil || umc != nil {
+			select {
+			case _, ok := <-cmc:
+				if !ok {
+					cmc = nil
+				}
+			case _, ok := <-umc:
+				if !ok {
+					umc = nil
+				}
+			}
+		}
+	}()
+
+	// Start additional workers only while there are collectors left to start.
+	// Once they are all running, drain without polling for more work.
+startWorkers:
+	for goroutineBudget > 0 {
 		select {
 		case metric, ok := <-cmc:
 			if !ok {
 				cmc = nil
-				break
+				continue
 			}
 			safeErrs.Append(processMetric(
 				metric, metricFamiliesByName,
-				metricHashes,
-				registeredDescIDs,
-				xxh,
-				&metrics,
+				metricHashes, registeredDescIDs, xxh, &metrics,
 			))
 		case metric, ok := <-umc:
 			if !ok {
 				umc = nil
-				break
+				continue
 			}
 			safeErrs.Append(processMetric(
 				metric, metricFamiliesByName,
-				metricHashes,
-				nil,
-				xxh,
-				&metrics,
+				metricHashes, nil, xxh, &metrics,
 			))
 		default:
-			if goroutineBudget <= 0 || len(checkedCollectors)+len(uncheckedCollectors) == 0 {
-				// All collectors are already being worked on or
-				// we have already as many goroutines started as
-				// there are collectors. Do the same as above,
-				// just without the default.
-				select {
-				case metric, ok := <-cmc:
-					if !ok {
-						cmc = nil
-						break
-					}
-					safeErrs.Append(processMetric(
-						metric, metricFamiliesByName,
-						metricHashes,
-						registeredDescIDs,
-						xxh,
-						&metrics,
-					))
-				case metric, ok := <-umc:
-					if !ok {
-						umc = nil
-						break
-					}
-					safeErrs.Append(processMetric(
-						metric, metricFamiliesByName,
-						metricHashes,
-						nil,
-						xxh,
-						&metrics,
-					))
-				}
-				break
+			if len(checkedCollectors)+len(uncheckedCollectors) == 0 {
+				break startWorkers
 			}
-			// Start more workers.
 			go collectWorker()
 			goroutineBudget--
 			runtime.Gosched()
 		}
-		// Once both checkedMetricChan and uncheckedMetricChan are closed
-		// and drained, the contraption above will nil out cmc and umc,
-		// and then we can leave the collect loop here.
-		if cmc == nil && umc == nil {
-			break
+	}
+
+	for cmc != nil && umc != nil {
+		select {
+		case metric, ok := <-cmc:
+			if !ok {
+				cmc = nil
+				continue
+			}
+			safeErrs.Append(processMetric(metric, metricFamiliesByName, metricHashes, registeredDescIDs, xxh, &metrics))
+		case metric, ok := <-umc:
+			if !ok {
+				umc = nil
+				continue
+			}
+			safeErrs.Append(processMetric(metric, metricFamiliesByName, metricHashes, nil, xxh, &metrics))
 		}
+	}
+	if cmc != nil {
+		for metric := range cmc {
+			safeErrs.Append(processMetric(metric, metricFamiliesByName, metricHashes, registeredDescIDs, xxh, &metrics))
+		}
+		cmc = nil
+	}
+	if umc != nil {
+		for metric := range umc {
+			safeErrs.Append(processMetric(metric, metricFamiliesByName, metricHashes, nil, xxh, &metrics))
+		}
+		umc = nil
 	}
 
 	r.lastMetricCount.Store(int64(len(metricHashes)))
