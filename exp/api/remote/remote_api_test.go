@@ -266,6 +266,27 @@ func TestWriteHandler_StatusCode(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("non-POST returns 405 with Allow header", func(t *testing.T) {
+		h := NewWriteHandler(storeFunc(func(*http.Request, WriteMessageType, WriteMode) (*WriteResponse, error) {
+			t.Fatal("store must not be called for non-POST requests")
+			return nil, nil
+		}), MessageTypes{WriteV2MessageType}, WithWriteHandlerMiddlewares())
+
+		for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+			req := httptest.NewRequest(method, "/api/v1/write", nil)
+			rec := httptest.NewRecorder()
+
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s: expected status 405, got %d", method, rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != http.MethodPost {
+				t.Errorf("%s: Allow header mismatch: want %q, got %q", method, http.MethodPost, got)
+			}
+		}
+	})
 }
 
 type mockStorage struct {
@@ -914,43 +935,76 @@ func TestSnappyDecodeMiddleware(t *testing.T) {
 	mw := SnappyDecodeMiddleware(tLogger)(successHandler)
 
 	t.Run("success", func(t *testing.T) {
-		// Populated by successHandler handler.
-		gotRequest = nil
 		expReq := testV2()
-
 		serializedExpReq, err := proto.Marshal(expReq)
 		if err != nil {
 			t.Fatal(err)
 		}
 		compressedExpReq := snappy.Encode(nil, serializedExpReq)
 
-		// Create HTTP request.
-		r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressedExpReq))
-		r.Header.Set("Content-Encoding", "snappy")
-		rw := httptest.NewRecorder()
+		for _, tc := range []struct {
+			name    string
+			headers []string
+		}{
+			{name: "lowercase snappy", headers: []string{"snappy"}},
+			{name: "uppercase SNAPPY", headers: []string{"SNAPPY"}},
+			{name: "mixed-case Snappy", headers: []string{"Snappy"}},
+			{name: "whitespace around snappy", headers: []string{" \tsnappy\t "}},
+			{name: "empty list elements with snappy", headers: []string{", snappy, "}},
+			{name: "empty header line plus snappy line", headers: []string{"", "snappy"}},
+			{name: "omitted Content-Encoding header", headers: nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Populated by successHandler.
+				gotRequest = nil
 
-		mw.ServeHTTP(rw, r)
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressedExpReq))
+				for _, h := range tc.headers {
+					r.Header.Add("Content-Encoding", h)
+				}
+				rw := httptest.NewRecorder()
 
-		if rw.Code != http.StatusOK {
-			t.Fatalf("expected status 200, got %d: %s", rw.Code, rw.Body.String())
-		}
-		if diff := cmp.Diff(expReq, gotRequest, protocmp.Transform()); diff != "" {
-			t.Fatalf("unexpected request after decoding: %s", diff)
+				mw.ServeHTTP(rw, r)
+
+				if rw.Code != http.StatusOK {
+					t.Fatalf("expected status 200, got %d: %s", rw.Code, rw.Body.String())
+				}
+				if diff := cmp.Diff(expReq, gotRequest, protocmp.Transform()); diff != "" {
+					t.Fatalf("unexpected request after decoding: %s", diff)
+				}
+			})
 		}
 	})
 
 	t.Run("unsupported encoding returns 415 with Accept-Encoding", func(t *testing.T) {
-		r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("test")))
-		r.Header.Set("Content-Encoding", "gzip")
-		rw := httptest.NewRecorder()
+		for _, tc := range []struct {
+			name    string
+			headers []string
+		}{
+			{name: "gzip", headers: []string{"gzip"}},
+			{name: "identity", headers: []string{"identity"}},
+			{name: "parameterized snappy", headers: []string{"snappy;q=1"}},
+			{name: "comma-separated snappy and gzip", headers: []string{"snappy, gzip"}},
+			{name: "duplicate snappy", headers: []string{"snappy, snappy"}},
+			{name: "multiple header lines snappy then gzip", headers: []string{"snappy", "gzip"}},
+			{name: "multiple header lines empty then gzip", headers: []string{"", "gzip"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("test")))
+				for _, h := range tc.headers {
+					r.Header.Add("Content-Encoding", h)
+				}
+				rw := httptest.NewRecorder()
 
-		mw.ServeHTTP(rw, r)
+				mw.ServeHTTP(rw, r)
 
-		if rw.Code != http.StatusUnsupportedMediaType {
-			t.Fatalf("expected status 415, got %d", rw.Code)
-		}
-		if got := rw.Header().Get("Accept-Encoding"); got != string(SnappyBlockCompression) {
-			t.Errorf("Accept-Encoding header mismatch: want %q, got %q", SnappyBlockCompression, got)
+				if rw.Code != http.StatusUnsupportedMediaType {
+					t.Fatalf("expected status 415, got %d", rw.Code)
+				}
+				if got := rw.Header().Get("Accept-Encoding"); got != string(SnappyBlockCompression) {
+					t.Errorf("Accept-Encoding header mismatch: want %q, got %q", SnappyBlockCompression, got)
+				}
+			})
 		}
 	})
 
