@@ -530,7 +530,8 @@ type HistogramVecOpts struct {
 }
 
 // NewHistogram creates a new Histogram based on the provided HistogramOpts. It
-// panics if the buckets in HistogramOpts are not in strictly increasing order.
+// panics if the buckets in HistogramOpts are not in strictly increasing order
+// or contain NaN.
 //
 // The returned implementation also implements ExemplarObserver. It is safe to
 // perform the corresponding type assertion. Exemplars are tracked separately
@@ -598,6 +599,9 @@ func newHistogram(desc *Desc, opts HistogramOpts, labelValues ...string) Histogr
 		h.nativeExemplars = makeNativeExemplars(opts.NativeHistogramExemplarTTL, opts.NativeHistogramMaxExemplars)
 	}
 	for i, upperBound := range h.upperBounds {
+		if math.IsNaN(upperBound) {
+			panic(errors.New("histogram buckets must not contain NaN"))
+		}
 		if i < len(h.upperBounds)-1 {
 			if upperBound >= h.upperBounds[i+1] {
 				panic(fmt.Errorf(

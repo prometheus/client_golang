@@ -132,12 +132,15 @@ func TestHistogramNonMonotonicBuckets(t *testing.T) {
 		"not strictly monotonic":  {1, 2, 2, 3},
 		"not monotonic at all":    {1, 2, 4, 3, 5},
 		"have +Inf in the middle": {1, 2, math.Inf(+1), 3},
+		"contain NaN":             {1, math.NaN(), 3},
+		"end with NaN":            {1, 2, math.NaN()},
+		"only NaN":                {math.NaN()},
 	}
 	for name, buckets := range testCases {
 		func() {
 			defer func() {
 				if r := recover(); r == nil {
-					t.Errorf("Buckets %v are %s but NewHistogram did not panic.", buckets, name)
+					t.Errorf("Buckets %v: %s, but NewHistogram did not panic.", buckets, name)
 				}
 			}()
 			_ = NewHistogram(HistogramOpts{
