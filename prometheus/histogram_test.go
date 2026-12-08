@@ -1051,6 +1051,99 @@ func TestNativeHistogram(t *testing.T) {
 	}
 }
 
+func TestNativeHistogramWidenZeroBucketConcurrentObserve(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sign float64
+	}{
+		{name: "positive", sign: 1},
+		{name: "negative", sign: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHistogram(HistogramOpts{
+				Name:                            "test_widen_zero_bucket",
+				NativeHistogramBucketFactor:     2,
+				NativeHistogramZeroThreshold:    0.125,
+				NativeHistogramMaxBucketNumber:  2,
+				NativeHistogramMaxZeroThreshold: 8,
+			}).(*histogram)
+			h.Observe(tc.sign)
+			h.Observe(2 * tc.sign)
+			// Populate both maps, including the empty buckets retained by Write.
+			for range 2 {
+				h.Write(&dto.Metric{})
+			}
+
+			// Start an observation, but delay its histogramCounts.observe until
+			// widening has selected its threshold and swapped the hot counts.
+			// These are the same steps as histogram.observe, with a controlled
+			// pause after acquiring the hot index.
+			n := atomic.AddUint64(&h.countAndHotIdx, 1)
+			pending := h.counts[n>>63]
+			done := make(chan struct{})
+			go func() {
+				h.Observe(4 * tc.sign)
+				close(done)
+			}()
+			for atomic.LoadUint64(&h.countAndHotIdx)>>63 == n>>63 {
+				runtime.Gosched()
+			}
+			v := 0.25 * tc.sign
+			pending.observe(v, h.findBucket(v), true)
+			<-done
+
+			want := &dto.Histogram{
+				SampleCount:      proto.Uint64(4),
+				SampleSum:        new(7.25 * tc.sign),
+				Schema:           proto.Int32(0),
+				ZeroThreshold:    proto.Float64(1),
+				ZeroCount:        proto.Uint64(2),
+				CreatedTimestamp: timestamppb.New(h.lastResetTime),
+			}
+			span := []*dto.BucketSpan{{Offset: proto.Int32(1), Length: proto.Uint32(2)}}
+			delta := []int64{1, 0}
+			check := func() {
+				t.Helper()
+				if tc.sign > 0 {
+					want.PositiveSpan, want.PositiveDelta = span, delta
+				} else {
+					want.NegativeSpan, want.NegativeDelta = span, delta
+				}
+				// Scraping twice checks both hot/cold maps after the merge.
+				for range 2 {
+					m := &dto.Metric{}
+					h.Write(m)
+					if !proto.Equal(want, m.GetHistogram()) {
+						t.Errorf("want histogram %q, got %q", want, m.GetHistogram())
+					}
+				}
+			}
+			check()
+			// Finish the pending Observe. Leaking the inner bucket above would
+			// cause this limit check to shrink the zero threshold to 0.25.
+			h.limitBuckets(pending, v, h.findBucket(v))
+			check()
+
+			// Continue widening, then reduce the schema at the maximum threshold.
+			for _, v := range []float64{8, 16, 32, 64} {
+				h.Observe(v * tc.sign)
+				*want.SampleCount++
+				*want.SampleSum += v * tc.sign
+				if *want.ZeroThreshold < 8 {
+					*want.ZeroThreshold *= 2
+					*want.ZeroCount++
+					*span[0].Offset++
+				} else {
+					*want.Schema = -1
+					*span[0].Offset = 2
+					delta[1] = 1
+				}
+				check()
+			}
+		})
+	}
+}
+
 func TestNativeHistogramConcurrency(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping test in short mode.")

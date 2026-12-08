@@ -1096,8 +1096,10 @@ func (h *histogram) maybeWidenZeroBucket(hot, cold *histogramCounts) bool {
 		return func(k, v any) bool {
 			key := k.(int)
 			bucket := v.(*int64)
-			if key == smallestKey {
-				// Merge into hot zero bucket...
+			if key <= smallestKey {
+				// Merge into hot zero bucket, including buckets created by
+				// concurrent observations after finding smallestKey but before
+				// swapping hot and cold counts...
 				atomic.AddUint64(&hot.nativeHistogramZeroBucket, uint64(atomic.LoadInt64(bucket)))
 				// ...and delete from cold counts.
 				coldBuckets.Delete(key)
