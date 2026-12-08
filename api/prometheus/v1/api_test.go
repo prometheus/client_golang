@@ -1693,6 +1693,66 @@ func TestAPIClientDo(t *testing.T) {
 				Detail: "404 error details",
 			},
 		},
+		// Prometheus also sends error responses with status codes other
+		// than 400 and 422, for example 503 for a timeout.
+		{
+			code: http.StatusServiceUnavailable,
+			response: &apiResponse{
+				Status:    "error",
+				Data:      gojson.RawMessage(`null`),
+				ErrorType: ErrTimeout,
+				Error:     "query timed out in expression evaluation",
+			},
+			expectedErr: &Error{
+				Type: ErrTimeout,
+				Msg:  "query timed out in expression evaluation",
+			},
+		},
+		{
+			code: 499,
+			response: &apiResponse{
+				Status:    "error",
+				Data:      gojson.RawMessage(`null`),
+				ErrorType: ErrCanceled,
+				Error:     "query was canceled in expression evaluation",
+			},
+			expectedErr: &Error{
+				Type: ErrCanceled,
+				Msg:  "query was canceled in expression evaluation",
+			},
+		},
+		{
+			code: http.StatusInternalServerError,
+			response: &apiResponse{
+				Status:    "error",
+				Data:      gojson.RawMessage(`null`),
+				ErrorType: "unavailable",
+				Error:     "admin APIs disabled",
+			},
+			expectedErr: &Error{
+				Type: "unavailable",
+				Msg:  "admin APIs disabled",
+			},
+		},
+		{
+			code:     http.StatusInternalServerError,
+			response: `{"status":"error"}`,
+			expectedErr: &Error{
+				Type: ErrServer,
+				Msg:  "server error: 500",
+			},
+		},
+		// A JSON body that is not an error response from the API, for
+		// example from a proxy, is returned as the error detail.
+		{
+			code:     http.StatusServiceUnavailable,
+			response: `{"kind":"Status","status":"Failure","message":"no endpoints available for service \"prometheus\"","code":503}`,
+			expectedErr: &Error{
+				Type:   ErrServer,
+				Msg:    "server error: 503",
+				Detail: `{"kind":"Status","status":"Failure","message":"no endpoints available for service \"prometheus\"","code":503}`,
+			},
+		},
 		{
 			code: http.StatusBadRequest,
 			response: &apiResponse{
