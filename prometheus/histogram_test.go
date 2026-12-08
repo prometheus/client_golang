@@ -1113,6 +1113,15 @@ func TestNativeHistogramWidenZeroBucketConcurrentObserve(t *testing.T) {
 				for range 2 {
 					m := &dto.Metric{}
 					h.Write(m)
+					for _, counts := range h.counts {
+						var actual uint32
+						countBucket := func(_, _ any) bool { actual++; return true }
+						counts.nativeHistogramBucketsPositive.Range(countBucket)
+						counts.nativeHistogramBucketsNegative.Range(countBucket)
+						if got := atomic.LoadUint32(&counts.nativeHistogramBucketsNumber); got != actual {
+							t.Errorf("sparse bucket number %d, want %d", got, actual)
+						}
+					}
 					if !proto.Equal(want, m.GetHistogram()) {
 						t.Errorf("want histogram %q, got %q", want, m.GetHistogram())
 					}
