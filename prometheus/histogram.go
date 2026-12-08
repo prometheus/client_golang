@@ -1921,10 +1921,16 @@ type constNativeHistogram struct {
 
 func validateCount(sum float64, count uint64, negativeBuckets, positiveBuckets map[int]int64, zeroBucket uint64) error {
 	var bucketPopulationSum int64
-	for _, v := range positiveBuckets {
+	for i, v := range positiveBuckets {
+		if v < 0 {
+			return fmt.Errorf("positive bucket %d has a negative count of %d", i, v)
+		}
 		bucketPopulationSum += v
 	}
-	for _, v := range negativeBuckets {
+	for i, v := range negativeBuckets {
+		if v < 0 {
+			return fmt.Errorf("negative bucket %d has a negative count of %d", i, v)
+		}
 		bucketPopulationSum += v
 	}
 	bucketPopulationSum += int64(zeroBucket)
@@ -1958,6 +1964,7 @@ func validateCount(sum float64, count uint64, negativeBuckets, positiveBuckets m
 // NewConstNativeHistogram returns an error if
 //   - the length of labelValues is not consistent with the variable labels in Desc or if Desc is invalid.
 //   - the schema passed is not between 8 and -4
+//   - a bucket in positiveBuckets or negativeBuckets has a negative count.
 //   - the sum of counts in all buckets including the zero bucket does not equal the count if sum is not NaN (or exceeds the count if sum is NaN)
 //
 // See https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#exponential-histograms for more details about the conversion from OTel to Prometheus.
