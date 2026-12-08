@@ -144,6 +144,57 @@ func TestSummaryObjectivesRange(t *testing.T) {
 	}
 }
 
+func TestSummaryMaxAgeShorterThanAgeBuckets(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		objectives map[float64]float64
+		maxAge     time.Duration
+		ageBuckets uint32
+		wantPanic  bool
+	}{
+		{
+			// MaxAge/AgeBuckets is 0, so Observe would loop forever.
+			name:       "default age buckets",
+			objectives: map[float64]float64{0.5: 0.05},
+			maxAge:     2,
+			wantPanic:  true,
+		},
+		{
+			name:       "explicit age buckets",
+			objectives: map[float64]float64{0.5: 0.05},
+			maxAge:     9 * time.Nanosecond,
+			ageBuckets: 10,
+			wantPanic:  true,
+		},
+		{
+			name:       "one nanosecond per age bucket",
+			objectives: map[float64]float64{0.5: 0.05},
+			maxAge:     10 * time.Nanosecond,
+			ageBuckets: 10,
+		},
+		{
+			// MaxAge does not apply to a summary without objectives.
+			name:   "no objectives",
+			maxAge: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); (r != nil) != tc.wantPanic {
+					t.Errorf("got panic %v, want panic %t", r, tc.wantPanic)
+				}
+			}()
+			_ = NewSummary(SummaryOpts{
+				Name:       "test_summary",
+				Help:       "less",
+				Objectives: tc.objectives,
+				MaxAge:     tc.maxAge,
+				AgeBuckets: tc.ageBuckets,
+			})
+		})
+	}
+}
+
 func benchmarkSummaryObserve(w int, b *testing.B) {
 	b.StopTimer()
 

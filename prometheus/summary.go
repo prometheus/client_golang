@@ -140,8 +140,8 @@ type SummaryOpts struct {
 
 	// MaxAge defines the duration for which an observation stays relevant
 	// for the summary. Only applies to pre-calculated quantiles, does not
-	// apply to _sum and _count. Must be positive. The default value is
-	// DefMaxAge.
+	// apply to _sum and _count. Must be positive and, if Objectives are
+	// set, at least AgeBuckets nanoseconds. The default value is DefMaxAge.
 	MaxAge time.Duration
 
 	// AgeBuckets is the number of buckets used to exclude observations that
@@ -258,6 +258,15 @@ func newSummary(desc *Desc, opts SummaryOpts, labelValues ...string) Summary {
 		s.init(s) // Init self-collection.
 		s.createdTs = timestamppb.New(opts.now())
 		return s
+	}
+
+	// Each age bucket must last at least one nanosecond. Otherwise, the
+	// stream rotation never advances and Observe or Write loops forever.
+	if opts.MaxAge < time.Duration(opts.AgeBuckets) {
+		panic(fmt.Errorf(
+			"illegal max age MaxAge=%v for AgeBuckets=%d, MaxAge must be at least one nanosecond per age bucket",
+			opts.MaxAge, opts.AgeBuckets,
+		))
 	}
 
 	s := &summary{
