@@ -67,6 +67,17 @@ var errQuantileLabelNotAllowed = fmt.Errorf(
 	"%q is not allowed as label name in summaries", quantileLabel,
 )
 
+// validateObjectives panics if a quantile in objectives is not within [0, 1].
+// Such a quantile would otherwise make Write panic with an index out of range
+// once the summary is collected.
+func validateObjectives(objectives map[float64]float64) {
+	for q := range objectives {
+		if math.IsNaN(q) || q < 0 || q > 1 {
+			panic(fmt.Errorf("illegal objective quantile %v, must be within [0, 1]", q))
+		}
+	}
+}
+
 // Default values for SummaryOpts.
 const (
 	// DefMaxAge is the default duration for which observations stay
@@ -122,9 +133,9 @@ type SummaryOpts struct {
 
 	// Objectives defines the quantile rank estimates with their respective
 	// absolute error. If Objectives[q] = e, then the value reported for q
-	// will be the φ-quantile value for some φ between q-e and q+e.  The
-	// default value is an empty map, resulting in a summary without
-	// quantiles.
+	// will be the φ-quantile value for some φ between q-e and q+e. Each q
+	// must be within [0, 1]. The default value is an empty map, resulting in
+	// a summary without quantiles.
 	Objectives map[float64]float64
 
 	// MaxAge defines the duration for which an observation stays relevant
@@ -217,6 +228,7 @@ func newSummary(desc *Desc, opts SummaryOpts, labelValues ...string) Summary {
 	if opts.Objectives == nil {
 		opts.Objectives = map[float64]float64{}
 	}
+	validateObjectives(opts.Objectives)
 
 	if opts.MaxAge < 0 {
 		panic(fmt.Errorf("illegal max age MaxAge=%v", opts.MaxAge))
@@ -584,6 +596,7 @@ func (v2) NewSummaryVec(opts SummaryVecOpts) *SummaryVec {
 			panic(errQuantileLabelNotAllowed)
 		}
 	}
+	validateObjectives(opts.Objectives)
 	desc := V2.NewDesc(
 		BuildFQName(opts.Namespace, opts.Subsystem, opts.Name),
 		opts.Help,
