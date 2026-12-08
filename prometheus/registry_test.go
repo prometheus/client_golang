@@ -1947,6 +1947,7 @@ func TestGatherChangingMetricCount(t *testing.T) {
 	}{
 		{"checked", 1, 0},
 		{"unchecked", 0, 4},
+		{"single_unchecked", 0, 1},
 		{"mixed", 1, 1},
 		{"multiple_checked", 4, 0},
 		{"multiple_mixed", 2, 2},
