@@ -674,14 +674,7 @@ func (hc *histogramCounts) observe(v float64, bucket int, doSparse bool) {
 			atomic.AddUint64(&hc.nativeHistogramZeroBucket, 1)
 		} else {
 			schema := atomic.LoadInt32(&hc.nativeHistogramSchema)
-			bits := math.Float64bits(vAbs)
-			biasedExp := int(bits >> 52)
-			var key int
-			if schema > 0 && uint(biasedExp-1) < 0x7fe {
-				key = findPositiveSchemaBucketKey(bits&((uint64(1)<<52)-1), biasedExp-1022, schema)
-			} else {
-				key = nativeHistogramBucketKeySlow(vAbs, bits, biasedExp, schema)
-			}
+			key := nativeHistogramBucketKey(vAbs, schema)
 			var bucketCreated bool
 			if math.Signbit(v) {
 				bucketCreated = addToBucket(&hc.nativeHistogramBucketsNegative, key, 1)
@@ -698,32 +691,43 @@ func (hc *histogramCounts) observe(v float64, bucket int, doSparse bool) {
 	atomic.AddUint64(&hc.count, 1)
 }
 
+func nativeHistogramBucketKey(vAbs float64, schema int32) int {
+	bits := math.Float64bits(vAbs)
+	biasedExp := int(bits >> 52)
+	if schema > 0 && uint(biasedExp-1) < 0x7fe {
+		return findPositiveSchemaBucketKey(bits&((uint64(1)<<52)-1), biasedExp-1022, schema)
+	}
+	return nativeHistogramBucketKeySlow(vAbs, bits, biasedExp, schema)
+}
+
 // nativeHistogramBoundsLUT maps the top (schema + 1) mantissa bits of a
 // normalized fraction in [0.5, 1.0) to its starting index in
-// nativeHistogramBounds[schema]. Because each linear interval has width
-// 2^(-(schema+2)) and the maximum slope of 2^schema * log2(frac) on [0.5, 1.0)
-// is 1 / (2 * ln(2)) < 0.73 < 1, at most one bucket boundary falls inside any
-// interval, so a lookup needs one table read and at most one comparison.
-var nativeHistogramBoundsLUT [nativeHistogramSchemaMaximum + 1][]uint16
+// nativeHistogramBounds[schema], packed at offset (1<<(schema+1)) | bin and
+// clamped to len(nativeHistogramBounds[schema])-1. Because each linear interval
+// has width 2^(-(schema+2)) and the maximum slope of 2^schema * log2(frac) on
+// [0.5, 1.0) is 2^(schema+1) / ln(2), the change across any interval is at most
+// 1 / (2 * ln(2)) < 0.73 < 1, so at most one bucket boundary falls inside any
+// interval and a lookup needs one table read and at most one comparison.
+var nativeHistogramBoundsLUT [1 << (nativeHistogramSchemaMaximum + 2)]uint8
 
 func init() {
 	for schema := 1; schema <= nativeHistogramSchemaMaximum; schema++ {
 		bounds := nativeHistogramBounds[schema]
 		bins := 1 << (schema + 1)
-		lut := make([]uint16, bins)
 		shift := uint(51 - schema)
 		for i := range bins {
 			loFrac := math.Float64frombits(uint64(0x3fe)<<52 | (uint64(i) << shift))
-			lut[i] = uint16(sort.SearchFloat64s(bounds, loFrac))
+			idx := min(sort.SearchFloat64s(bounds, loFrac), len(bounds)-1)
+			nativeHistogramBoundsLUT[bins|i] = uint8(idx)
 		}
-		nativeHistogramBoundsLUT[schema] = lut
 	}
 }
 
 func findPositiveSchemaBucketKey(fracBits uint64, exp int, schema int32) int {
 	bounds := nativeHistogramBounds[schema]
-	idx := int(nativeHistogramBoundsLUT[schema][fracBits>>uint(51-schema)])
-	if idx < len(bounds) && bounds[idx] < math.Float64frombits(uint64(0x3fe)<<52|fracBits) {
+	bin := fracBits >> uint(51-schema)
+	idx := int(nativeHistogramBoundsLUT[(1<<(uint(schema)+1))|bin])
+	if bounds[idx] < math.Float64frombits(uint64(0x3fe)<<52|fracBits) {
 		idx++
 	}
 	return idx + ((exp - 1) << schema)

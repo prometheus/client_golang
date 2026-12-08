@@ -140,6 +140,7 @@ func BenchmarkNativeHistogramObserve(b *testing.B) {
 		wantSchema int32
 		vals       []float64
 	}{
+		{name: "schema=0", factor: 2.0, wantSchema: 0, vals: inputs},
 		{name: "schema=1", factor: 1.5, wantSchema: 1, vals: inputs},
 		{name: "schema=3", factor: 1.1, wantSchema: 3, vals: inputs},
 		{name: "schema=5", factor: 1.025, wantSchema: 5, vals: inputs},
@@ -147,6 +148,7 @@ func BenchmarkNativeHistogramObserve(b *testing.B) {
 		{name: "zero", factor: 1.002, wantSchema: 8, vals: zeroInputs},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
 			his := NewHistogram(HistogramOpts{
 				Name:                        "bench_native_histogram",
 				Help:                        "Benchmark native histogram observe.",
@@ -162,7 +164,7 @@ func BenchmarkNativeHistogramObserve(b *testing.B) {
 			b.ResetTimer()
 			var i int
 			for b.Loop() {
-				his.Observe(tc.vals[i&1023])
+				his.Observe(tc.vals[i&(len(tc.vals)-1)])
 				i++
 			}
 		})
@@ -1042,6 +1044,47 @@ func TestNativeHistogram(t *testing.T) {
 				CreatedTimestamp: timestamppb.New(now.Add(9 * time.Minute)), // We expect reset to happen after 8 minutes.
 			},
 		},
+		{
+			name:          "schema 0 with subnormals and positive infinity",
+			observations:  []float64{math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64, math.Inf(1)},
+			factor:        2.0,
+			zeroThreshold: NativeHistogramZeroThresholdZero,
+			want: &dto.Histogram{
+				SampleCount:   proto.Uint64(3),
+				SampleSum:     proto.Float64(math.Inf(1)),
+				Schema:        proto.Int32(0),
+				ZeroThreshold: proto.Float64(0),
+				ZeroCount:     proto.Uint64(0),
+				PositiveSpan: []*dto.BucketSpan{
+					{Offset: proto.Int32(-1074), Length: proto.Uint32(1)},
+					{Offset: proto.Int32(2098), Length: proto.Uint32(1)},
+				},
+				PositiveDelta: []int64{1, 0},
+				NegativeSpan: []*dto.BucketSpan{
+					{Offset: proto.Int32(-1074), Length: proto.Uint32(1)},
+				},
+				NegativeDelta:    []int64{1},
+				CreatedTimestamp: timestamppb.New(now),
+			},
+		},
+		{
+			name:          "zeroThreshold MaxFloat64 with negative infinity",
+			observations:  []float64{-1, math.Inf(-1)},
+			factor:        1.002,
+			zeroThreshold: math.MaxFloat64,
+			want: &dto.Histogram{
+				SampleCount:   proto.Uint64(2),
+				SampleSum:     proto.Float64(math.Inf(-1)),
+				Schema:        proto.Int32(8),
+				ZeroThreshold: proto.Float64(math.MaxFloat64),
+				ZeroCount:     proto.Uint64(1),
+				NegativeSpan: []*dto.BucketSpan{
+					{Offset: proto.Int32(262145), Length: proto.Uint32(1)},
+				},
+				NegativeDelta:    []int64{1},
+				CreatedTimestamp: timestamppb.New(now),
+			},
+		},
 	}
 
 	for _, s := range scenarios {
@@ -1672,29 +1715,29 @@ func TestNativeHistogramBucketKeyParity(t *testing.T) {
 		return key
 	}
 
-	// Verify the invariant that each LUT bin spans at most one bucket boundary.
+	// Verify the invariant that each LUT bin spans at most one bucket boundary,
+	// and assert findPositiveSchemaBucketKey on every bin's endpoints.
 	for schema := 1; schema <= nativeHistogramSchemaMaximum; schema++ {
 		bounds := nativeHistogramBounds[schema]
 		bins := 1 << (schema + 1)
 		shift := uint(51 - schema)
 		for i := range bins {
-			loFrac := math.Float64frombits(uint64(0x3fe)<<52 | (uint64(i) << shift))
-			hiFrac := math.Float64frombits(uint64(0x3fe)<<52 | (((uint64(i) + 1) << shift) - 1))
+			loFracBits := uint64(i) << shift
+			hiFracBits := ((uint64(i) + 1) << shift) - 1
+			loFrac := math.Float64frombits(uint64(0x3fe)<<52 | loFracBits)
+			hiFrac := math.Float64frombits(uint64(0x3fe)<<52 | hiFracBits)
 			loIdx := sort.SearchFloat64s(bounds, loFrac)
 			hiIdx := sort.SearchFloat64s(bounds, hiFrac)
 			if hiIdx-loIdx > 1 {
 				t.Fatalf("schema %d bin %d spans multiple bounds (%d -> %d)", schema, i, loIdx, hiIdx)
 			}
+			if got := findPositiveSchemaBucketKey(loFracBits, 1, int32(schema)); got != loIdx {
+				t.Fatalf("schema %d bin %d loFrac: got %d, want %d", schema, i, got, loIdx)
+			}
+			if got := findPositiveSchemaBucketKey(hiFracBits, 1, int32(schema)); got != hiIdx {
+				t.Fatalf("schema %d bin %d hiFrac: got %d, want %d", schema, i, got, hiIdx)
+			}
 		}
-	}
-
-	keyFor := func(vAbs float64, schema int32) int {
-		bits := math.Float64bits(vAbs)
-		biasedExp := int(bits >> 52)
-		if schema > 0 && uint(biasedExp-1) < 0x7fe {
-			return findPositiveSchemaBucketKey(bits&((uint64(1)<<52)-1), biasedExp-1022, schema)
-		}
-		return nativeHistogramBucketKeySlow(vAbs, bits, biasedExp, schema)
 	}
 
 	rng := rand.New(rand.NewSource(42))
@@ -1704,7 +1747,7 @@ func TestNativeHistogramBucketKeyParity(t *testing.T) {
 				return
 			}
 			vAbs := math.Abs(v)
-			if got, want := keyFor(vAbs, schema), refKey(vAbs, schema); got != want {
+			if got, want := nativeHistogramBucketKey(vAbs, schema), refKey(vAbs, schema); got != want {
 				t.Fatalf("schema=%d v=%g (%#x): got key %d, want %d", schema, vAbs, math.Float64bits(vAbs), got, want)
 			}
 		}
