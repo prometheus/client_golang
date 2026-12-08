@@ -1459,10 +1459,15 @@ func ExampleRegistry_grouping() {
 }
 
 type customCollector struct {
+	desc        *prometheus.Desc
 	collectFunc func(ch chan<- prometheus.Metric)
 }
 
-func (co *customCollector) Describe(_ chan<- *prometheus.Desc) {}
+func (co *customCollector) Describe(ch chan<- *prometheus.Desc) {
+	if co.desc != nil {
+		ch <- co.desc
+	}
+}
 
 func (co *customCollector) Collect(ch chan<- prometheus.Metric) {
 	co.collectFunc(ch)
@@ -1929,6 +1934,50 @@ func TestGatherAlternatingRegistries(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("got %d metrics, want %d", got, tc.want)
 			}
+		}
+	}
+}
+
+// BenchmarkGatherChangingMetricCount alternates one metric and n metrics per
+// collector on the same registry. Each iteration includes both scrapes.
+func BenchmarkGatherChangingMetricCount(b *testing.B) {
+	for _, mode := range []string{"checked", "unchecked", "mixed"} {
+		for _, n := range []int{10, 1000, 10000} {
+			b.Run(fmt.Sprintf("%s/metrics=%d", mode, n), func(b *testing.B) {
+				reg := prometheus.NewRegistry()
+				small := true
+				for i := range 2 {
+					vec := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+						Name: fmt.Sprintf("changing_gauge_%d", i), Help: "help",
+					}, []string{"id"})
+					for j := range n {
+						vec.WithLabelValues(strconv.Itoa(j)).Set(float64(j))
+					}
+					one := vec.WithLabelValues("0")
+					c := &customCollector{collectFunc: func(ch chan<- prometheus.Metric) {
+						if small {
+							ch <- one
+							return
+						}
+						vec.Collect(ch)
+					}}
+					if mode == "checked" || mode == "mixed" && i == 0 {
+						c.desc = one.Desc()
+					}
+					reg.MustRegister(c)
+				}
+				if _, err := reg.Gather(); err != nil {
+					b.Fatal(err)
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					for _, small = range []bool{true, false} {
+						if _, err := reg.Gather(); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			})
 		}
 	}
 }
