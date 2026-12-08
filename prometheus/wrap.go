@@ -162,16 +162,48 @@ func (c *wrappingCollector) Collect(ch chan<- Metric) {
 		c.wrappedCollector.Collect(wrappedCh)
 		close(wrappedCh)
 	}()
+	// If an inner metric's Desc panics below, drain the channel so the
+	// goroutine above can finish instead of blocking forever on a send.
+	defer func() {
+		for range wrappedCh {
+		}
+	}()
+	// Metrics sharing a Desc, like the children of a MetricVec, usually arrive
+	// one after another, so a Desc that repeats the previous one is wrapped
+	// once here and reused. The first metric of a run keeps wrapping lazily in
+	// Desc, i.e. in the goroutine that consumes ch: moving that work here
+	// would serialize it with this loop and slow down collectors that create
+	// a new Desc per metric. The memo lives for this Collect call only, as
+	// collectors that create new Descs on every Collect would make a
+	// longer-lived cache grow.
+	var lastDesc, lastWrappedDesc *Desc
 	for m := range wrappedCh {
 		if m == nil {
 			ch <- nil
 			continue
 		}
-		ch <- &wrappingMetric{
+		wm := &wrappingMetric{
 			wrappedMetric: m,
 			prefix:        c.prefix,
 			labels:        c.labels,
 		}
+		var desc *Desc
+		if inner, ok := m.(*wrappingMetric); ok {
+			// Use only a Desc the inner wrapper already built; calling Desc
+			// on a lazy one would build it here and again when consumed.
+			desc = inner.desc
+		} else {
+			desc = m.Desc()
+		}
+		if desc == nil || desc != lastDesc {
+			lastDesc, lastWrappedDesc = desc, nil
+		} else {
+			if lastWrappedDesc == nil {
+				lastWrappedDesc = wrapDesc(desc, c.prefix, c.labels)
+			}
+			wm.desc = lastWrappedDesc
+		}
+		ch <- wm
 	}
 }
 
@@ -199,9 +231,13 @@ type wrappingMetric struct {
 	wrappedMetric Metric
 	prefix        string
 	labels        Labels
+	desc          *Desc // Wrapped Desc precomputed by Collect, if any.
 }
 
 func (m *wrappingMetric) Desc() *Desc {
+	if m.desc != nil {
+		return m.desc
+	}
 	return wrapDesc(m.wrappedMetric.Desc(), m.prefix, m.labels)
 }
 
