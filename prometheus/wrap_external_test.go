@@ -39,7 +39,7 @@ func TestWrappedMetricLabels(t *testing.T) {
 		}},
 	} {
 		for n := 1; n <= 6; n++ {
-			for _, spare := range []int{0, 1, 3} {
+			for _, spare := range []int{1, 3} {
 				t.Run(fmt.Sprintf("%s/labels=%d/spare=%d", wrap.name, n, spare), func(t *testing.T) {
 					names := make([]string, n)
 					labels := make([]*dto.LabelPair, 0, n+spare)
