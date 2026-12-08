@@ -104,6 +104,97 @@ func TestSummaryVecWithQuantileLabel(t *testing.T) {
 	}, []string{"quantile"})
 }
 
+func TestSummaryObjectivesRange(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		quantile  float64
+		wantPanic bool
+	}{
+		{name: "zero", quantile: 0},
+		{name: "one", quantile: 1},
+		{name: "above one", quantile: 1.5, wantPanic: true},
+		{name: "negative", quantile: -0.1, wantPanic: true},
+		{name: "NaN", quantile: math.NaN(), wantPanic: true},
+	} {
+		opts := SummaryOpts{
+			Name:       "test_summary",
+			Help:       "less",
+			Objectives: map[float64]float64{tc.quantile: 0.01},
+		}
+		for _, constructor := range []struct {
+			name string
+			fn   func()
+		}{
+			{name: "Summary", fn: func() { NewSummary(opts) }},
+			{name: "SummaryVec", fn: func() { NewSummaryVec(opts, []string{"label"}) }},
+		} {
+			t.Run(tc.name+"/"+constructor.name, func(t *testing.T) {
+				defer func() {
+					r := recover()
+					if tc.wantPanic && r == nil {
+						t.Error("Expected a panic for an objective quantile out of range.")
+					}
+					if !tc.wantPanic && r != nil {
+						t.Errorf("unexpected panic: %v", r)
+					}
+				}()
+				constructor.fn()
+			})
+		}
+	}
+}
+
+func TestSummaryMaxAgeShorterThanAgeBuckets(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		objectives map[float64]float64
+		maxAge     time.Duration
+		ageBuckets uint32
+		wantPanic  bool
+	}{
+		{
+			// MaxAge/AgeBuckets is 0, so Observe would loop forever.
+			name:       "default age buckets",
+			objectives: map[float64]float64{0.5: 0.05},
+			maxAge:     2,
+			wantPanic:  true,
+		},
+		{
+			name:       "explicit age buckets",
+			objectives: map[float64]float64{0.5: 0.05},
+			maxAge:     9 * time.Nanosecond,
+			ageBuckets: 10,
+			wantPanic:  true,
+		},
+		{
+			name:       "one nanosecond per age bucket",
+			objectives: map[float64]float64{0.5: 0.05},
+			maxAge:     10 * time.Nanosecond,
+			ageBuckets: 10,
+		},
+		{
+			// MaxAge does not apply to a summary without objectives.
+			name:   "no objectives",
+			maxAge: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); (r != nil) != tc.wantPanic {
+					t.Errorf("got panic %v, want panic %t", r, tc.wantPanic)
+				}
+			}()
+			_ = NewSummary(SummaryOpts{
+				Name:       "test_summary",
+				Help:       "less",
+				Objectives: tc.objectives,
+				MaxAge:     tc.maxAge,
+				AgeBuckets: tc.ageBuckets,
+			})
+		})
+	}
+}
+
 func benchmarkSummaryObserve(w int, b *testing.B) {
 	b.StopTimer()
 

@@ -266,6 +266,27 @@ func TestWriteHandler_StatusCode(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("non-POST returns 405 with Allow header", func(t *testing.T) {
+		h := NewWriteHandler(storeFunc(func(*http.Request, WriteMessageType, WriteMode) (*WriteResponse, error) {
+			t.Fatal("store must not be called for non-POST requests")
+			return nil, nil
+		}), MessageTypes{WriteV2MessageType}, WithWriteHandlerMiddlewares())
+
+		for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+			req := httptest.NewRequest(method, "/api/v1/write", nil)
+			rec := httptest.NewRecorder()
+
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s: expected status 405, got %d", method, rec.Code)
+			}
+			if got := rec.Header().Get("Allow"); got != http.MethodPost {
+				t.Errorf("%s: Allow header mismatch: want %q, got %q", method, http.MethodPost, got)
+			}
+		}
+	})
 }
 
 type mockStorage struct {
@@ -695,7 +716,196 @@ func TestRemoteAPI_Write_WithHandler(t *testing.T) {
 			t.Fatal("expected error when 204 response omits PRW 2.0 written headers, got nil")
 		}
 	})
+
+	t.Run("retry logging records context and summary", func(t *testing.T) {
+		type logEntry struct {
+			level slog.Level
+			msg   string
+			attrs map[string]any
+		}
+		var mu sync.Mutex
+		var logs []logEntry
+
+		handler := &testLogHandler{
+			onRecord: func(r slog.Record) {
+				mu.Lock()
+				defer mu.Unlock()
+				attrs := make(map[string]any)
+				r.Attrs(func(a slog.Attr) bool {
+					attrs[a.Key] = a.Value.Any()
+					return true
+				})
+				logs = append(logs, logEntry{level: r.Level, msg: r.Message, attrs: attrs})
+			},
+		}
+		tLogger := slog.New(handler)
+
+		var attempts int
+		mStore := &retryThenSucceedStorage{
+			failTimes: 1,
+			attempts:  &attempts,
+		}
+		srv := httptest.NewServer(NewWriteHandler(mStore, MessageTypes{WriteV2MessageType}, WithWriteHandlerLogger(tLogger)))
+		t.Cleanup(srv.Close)
+
+		client, err := NewAPI(srv.URL,
+			WithAPIHTTPClient(srv.Client()),
+			WithAPILogger(tLogger),
+			WithAPIPath("api/v1/write"),
+			WithAPIBackoff(BackoffConfig{
+				Min:        1 * time.Millisecond,
+				Max:        1 * time.Millisecond,
+				MaxRetries: 3,
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := testV2()
+		_, err = client.Write(context.Background(), WriteV2MessageType, WriteModeNone, req)
+		if err != nil {
+			t.Fatalf("expected write to succeed after retry, got %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		var foundErrorLog, foundDebugLog bool
+		for _, entry := range logs {
+			if entry.level == slog.LevelError && entry.msg == "failed to send remote write request; retrying after backoff" {
+				if r, ok := entry.attrs["retries"]; ok && (r == int64(1) || r == 1) {
+					foundErrorLog = true
+				}
+			}
+			if entry.level == slog.LevelDebug && entry.msg == "successfully sent remote write request after retries" {
+				if r, ok := entry.attrs["retries"]; ok && (r == int64(1) || r == 1) {
+					foundDebugLog = true
+				}
+			}
+		}
+
+		if !foundErrorLog {
+			t.Errorf("expected error log with retries attribute during backoff, got logs: %+v", logs)
+		}
+		if !foundDebugLog {
+			t.Errorf("expected debug log with retries summary after retry success, got logs: %+v", logs)
+		}
+	})
+
+	t.Run("retries exhausted is logged only when the retry limit is reached", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			cancel  bool
+			wantLog bool
+		}{
+			{name: "retry limit reached", wantLog: true},
+			{name: "context canceled", cancel: true, wantLog: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var mu sync.Mutex
+				var messages []string
+				tLogger := slog.New(&testLogHandler{onRecord: func(r slog.Record) {
+					mu.Lock()
+					defer mu.Unlock()
+					messages = append(messages, r.Message)
+				}})
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				// Every attempt gets a retryable 500. In the canceled case the
+				// context is canceled before the response comes back, so the
+				// backoff stops because of ctx and not because of the limit.
+				transport := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+					if tc.cancel {
+						cancel()
+					}
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Status:     "500 Internal Server Error",
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				})
+
+				client, err := NewAPI("http://example.com",
+					WithAPIHTTPClient(&http.Client{Transport: transport}),
+					WithAPILogger(tLogger),
+					WithAPIBackoff(BackoffConfig{
+						Min:        1 * time.Millisecond,
+						Max:        1 * time.Millisecond,
+						MaxRetries: 1,
+					}),
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				_, err = client.Write(ctx, WriteV2MessageType, WriteModeNone, testV2())
+				if err == nil {
+					t.Fatal("expected write to fail")
+				}
+
+				mu.Lock()
+				defer mu.Unlock()
+				logged := false
+				for _, m := range messages {
+					if m == "remote write request failed; retries exhausted" {
+						logged = true
+					}
+				}
+				if logged != tc.wantLog {
+					t.Errorf("retries exhausted logged = %v, want %v; logs: %v", logged, tc.wantLog, messages)
+				}
+			})
+		}
+	})
 }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type retryThenSucceedStorage struct {
+	failTimes int
+	attempts  *int
+}
+
+func (s *retryThenSucceedStorage) Store(req *http.Request, _ WriteMessageType, _ WriteMode) (*WriteResponse, error) {
+	*s.attempts++
+	w := NewWriteResponse()
+	if *s.attempts <= s.failTimes {
+		w.SetStatusCode(http.StatusInternalServerError)
+		return w, errors.New("temporary storage error")
+	}
+	serializedRequest, err := io.ReadAll(req.Body)
+	if err != nil {
+		w.SetStatusCode(http.StatusBadRequest)
+		return w, err
+	}
+	r := &writev2.Request{}
+	if err := proto.Unmarshal(serializedRequest, r); err != nil {
+		w.SetStatusCode(http.StatusInternalServerError)
+		return w, err
+	}
+	w.Add(stats(r))
+	w.SetStatusCode(http.StatusNoContent)
+	return w, nil
+}
+
+type testLogHandler struct {
+	onRecord func(slog.Record)
+}
+
+func (h *testLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *testLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if h.onRecord != nil {
+		h.onRecord(r)
+	}
+	return nil
+}
+func (h *testLogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *testLogHandler) WithGroup(_ string) slog.Handler      { return h }
 
 type asyncResponseStore struct{}
 
@@ -725,43 +935,76 @@ func TestSnappyDecodeMiddleware(t *testing.T) {
 	mw := SnappyDecodeMiddleware(tLogger)(successHandler)
 
 	t.Run("success", func(t *testing.T) {
-		// Populated by successHandler handler.
-		gotRequest = nil
 		expReq := testV2()
-
 		serializedExpReq, err := proto.Marshal(expReq)
 		if err != nil {
 			t.Fatal(err)
 		}
 		compressedExpReq := snappy.Encode(nil, serializedExpReq)
 
-		// Create HTTP request.
-		r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressedExpReq))
-		r.Header.Set("Content-Encoding", "snappy")
-		rw := httptest.NewRecorder()
+		for _, tc := range []struct {
+			name    string
+			headers []string
+		}{
+			{name: "lowercase snappy", headers: []string{"snappy"}},
+			{name: "uppercase SNAPPY", headers: []string{"SNAPPY"}},
+			{name: "mixed-case Snappy", headers: []string{"Snappy"}},
+			{name: "whitespace around snappy", headers: []string{" \tsnappy\t "}},
+			{name: "empty list elements with snappy", headers: []string{", snappy, "}},
+			{name: "empty header line plus snappy line", headers: []string{"", "snappy"}},
+			{name: "omitted Content-Encoding header", headers: nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Populated by successHandler.
+				gotRequest = nil
 
-		mw.ServeHTTP(rw, r)
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressedExpReq))
+				for _, h := range tc.headers {
+					r.Header.Add("Content-Encoding", h)
+				}
+				rw := httptest.NewRecorder()
 
-		if rw.Code != http.StatusOK {
-			t.Fatalf("expected status 200, got %d: %s", rw.Code, rw.Body.String())
-		}
-		if diff := cmp.Diff(expReq, gotRequest, protocmp.Transform()); diff != "" {
-			t.Fatalf("unexpected request after decoding: %s", diff)
+				mw.ServeHTTP(rw, r)
+
+				if rw.Code != http.StatusOK {
+					t.Fatalf("expected status 200, got %d: %s", rw.Code, rw.Body.String())
+				}
+				if diff := cmp.Diff(expReq, gotRequest, protocmp.Transform()); diff != "" {
+					t.Fatalf("unexpected request after decoding: %s", diff)
+				}
+			})
 		}
 	})
 
 	t.Run("unsupported encoding returns 415 with Accept-Encoding", func(t *testing.T) {
-		r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("test")))
-		r.Header.Set("Content-Encoding", "gzip")
-		rw := httptest.NewRecorder()
+		for _, tc := range []struct {
+			name    string
+			headers []string
+		}{
+			{name: "gzip", headers: []string{"gzip"}},
+			{name: "identity", headers: []string{"identity"}},
+			{name: "parameterized snappy", headers: []string{"snappy;q=1"}},
+			{name: "comma-separated snappy and gzip", headers: []string{"snappy, gzip"}},
+			{name: "duplicate snappy", headers: []string{"snappy, snappy"}},
+			{name: "multiple header lines snappy then gzip", headers: []string{"snappy", "gzip"}},
+			{name: "multiple header lines empty then gzip", headers: []string{"", "gzip"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("test")))
+				for _, h := range tc.headers {
+					r.Header.Add("Content-Encoding", h)
+				}
+				rw := httptest.NewRecorder()
 
-		mw.ServeHTTP(rw, r)
+				mw.ServeHTTP(rw, r)
 
-		if rw.Code != http.StatusUnsupportedMediaType {
-			t.Fatalf("expected status 415, got %d", rw.Code)
-		}
-		if got := rw.Header().Get("Accept-Encoding"); got != string(SnappyBlockCompression) {
-			t.Errorf("Accept-Encoding header mismatch: want %q, got %q", SnappyBlockCompression, got)
+				if rw.Code != http.StatusUnsupportedMediaType {
+					t.Fatalf("expected status 415, got %d", rw.Code)
+				}
+				if got := rw.Header().Get("Accept-Encoding"); got != string(SnappyBlockCompression) {
+					t.Errorf("Accept-Encoding header mismatch: want %q, got %q", SnappyBlockCompression, got)
+				}
+			})
 		}
 	})
 
