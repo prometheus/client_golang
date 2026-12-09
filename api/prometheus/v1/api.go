@@ -20,6 +20,7 @@ import (
 	gojson "encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -1179,6 +1180,21 @@ func formatDuration(d time.Duration) string {
 	return strconv.FormatFloat(d.Seconds(), 'f', -1, 64)
 }
 
+var (
+	// MinTime mirrors Prometheus server's v1.MinTime.
+	MinTime = time.Unix(math.MinInt64/1000+62135596801, 0).UTC()
+	// MaxTime mirrors Prometheus server's v1.MaxTime.
+	MaxTime = time.Unix(math.MaxInt64/1000-62135596801, 999999999).UTC()
+)
+
+// formatTime clamps to [MinTime, MaxTime] first: model.Earliest/model.Latest
+// otherwise overflow formatTime's float64 precision (#951).
 func formatTime(t time.Time) string {
+	switch {
+	case t.Before(MinTime):
+		t = MinTime
+	case t.After(MaxTime):
+		t = MaxTime
+	}
 	return strconv.FormatFloat(float64(t.Unix())+float64(t.Nanosecond())/1e9, 'f', -1, 64)
 }
