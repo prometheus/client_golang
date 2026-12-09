@@ -1051,7 +1051,7 @@ func TestNativeHistogram(t *testing.T) {
 			zeroThreshold: NativeHistogramZeroThresholdZero,
 			want: &dto.Histogram{
 				SampleCount:   proto.Uint64(3),
-				SampleSum:     proto.Float64(math.Inf(1)),
+				SampleSum:     new(math.Inf(1)),
 				Schema:        proto.Int32(0),
 				ZeroThreshold: proto.Float64(0),
 				ZeroCount:     proto.Uint64(0),
@@ -1074,7 +1074,7 @@ func TestNativeHistogram(t *testing.T) {
 			zeroThreshold: math.MaxFloat64,
 			want: &dto.Histogram{
 				SampleCount:   proto.Uint64(2),
-				SampleSum:     proto.Float64(math.Inf(-1)),
+				SampleSum:     new(math.Inf(-1)),
 				Schema:        proto.Int32(8),
 				ZeroThreshold: proto.Float64(math.MaxFloat64),
 				ZeroCount:     proto.Uint64(1),
