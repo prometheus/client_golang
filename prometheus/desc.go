@@ -101,6 +101,9 @@ func NewDesc(fqName, help string, variableLabels []string, constLabels Labels) *
 // For constLabels, the label values are constant. Therefore, they are fully
 // specified in the Desc. See the Collector example for a usage pattern.
 func (v2) NewDesc(fqName, help string, variableLabels ConstrainableLabels, constLabels Labels, opts ...DescOpt) *Desc {
+	if variableLabels == nil {
+		variableLabels = UnconstrainedLabels(nil)
+	}
 	d := &Desc{
 		fqName:         fqName,
 		help:           help,
