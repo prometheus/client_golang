@@ -15,6 +15,7 @@ package prometheus
 
 import (
 	"fmt"
+	"iter"
 	"slices"
 	"sync"
 	"time"
@@ -90,7 +91,6 @@ func (v2) NewMetricVec(opts MetricVecOpts) *MetricVec {
 	}
 	return &MetricVec{
 		metricMap: &metricMap{
-			metrics:   map[uint64][]metricWithLabelValues{},
 			desc:      opts.Desc,
 			newMetric: opts.NewMetric,
 			ttl:       opts.TTL,
@@ -381,11 +381,19 @@ type curriedLabelValue struct {
 // metricMap is a helper for metricVec and shared between differently curried
 // metricVecs.
 type metricMap struct {
-	mtx       sync.RWMutex // Protects metrics.
-	metrics   map[uint64][]metricWithLabelValues
+	// Writers and collection snapshots hold mtx. TTL lookups also hold it so
+	// checking expiration and refreshing a child are ordered with cleanup.
+	mtx sync.RWMutex
+	// Singleton leaves are immutable. Collision arrays are protected by mtx.
+	metrics   metricTrie
 	desc      *Desc
 	newMetric func(labelValues ...string) Metric
 	ttl       time.Duration // 0 disables TTL; see MetricVecOpts.TTL.
+}
+
+// allMetrics iterates over the hash buckets. The caller must hold m.mtx.
+func (m *metricMap) allMetrics() iter.Seq2[uint64, *metricTrieNode] {
+	return func(yield func(uint64, *metricTrieNode) bool) { m.metrics.Range(yield) }
 }
 
 // Describe implements Collector. It will send exactly one Desc to the provided
@@ -397,27 +405,29 @@ func (m *metricMap) Describe(ch chan<- *Desc) {
 // Collect implements Collector.
 func (m *metricMap) Collect(ch chan<- Metric) {
 	m.mtx.RLock()
-	total := 0
-	for _, metrics := range m.metrics {
-		total += len(metrics)
-	}
-	snapshot := make([]Metric, 0, total)
+	snapshot := make([]Metric, 0, m.metrics.size)
 	var deadline int64
 	if m.ttl > 0 {
 		deadline = time.Now().Add(-m.ttl).UnixMilli()
 	}
-	for _, metrics := range m.metrics {
-		for _, metric := range metrics {
-			if m.ttl > 0 {
-				if tm, ok := metric.metric.(ttlMetric); ok && tm.lastAccessed() < deadline {
-					continue
-				}
+	add := func(metric Metric) {
+		if m.ttl > 0 {
+			if tm, ok := metric.(ttlMetric); ok && tm.lastAccessed() < deadline {
+				return
 			}
-			snapshot = append(snapshot, unwrapTTLMetric(metric.metric))
+		}
+		snapshot = append(snapshot, unwrapTTLMetric(metric))
+	}
+	for _, node := range m.allMetrics() {
+		if bucket, ok := node.value.(*metricTrieCollision); ok {
+			for _, metric := range bucket.metrics {
+				add(metric.metric)
+			}
+		} else {
+			add(node.metric())
 		}
 	}
 	m.mtx.RUnlock()
-
 	for _, metric := range snapshot {
 		ch <- metric
 	}
@@ -431,21 +441,10 @@ func (m *metricMap) cleanupExpired() int {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 
-	var numDeleted int
-	for h, metrics := range m.metrics {
-		origLen := len(metrics)
-		remaining := slices.DeleteFunc(metrics, func(metric metricWithLabelValues) bool {
-			tm, ok := metric.metric.(ttlMetric)
-			return ok && tm.lastAccessed() < deadline
-		})
-		numDeleted += origLen - len(remaining)
-		if len(remaining) == 0 {
-			delete(m.metrics, h)
-		} else if len(remaining) < origLen {
-			m.metrics[h] = remaining
-		}
-	}
-	return numDeleted
+	return m.deleteMatching(func(metric metricWithLabelValues) bool {
+		tm, ok := metric.metric.(ttlMetric)
+		return ok && tm.lastAccessed() < deadline
+	})
 }
 
 // Refresh a live metric or return false if it has expired.
@@ -468,9 +467,7 @@ func (m *metricMap) Reset() {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 
-	for h := range m.metrics {
-		delete(m.metrics, h)
-	}
+	m.metrics.Clear()
 }
 
 // deleteByHashWithLabelValues removes the metric from the hash bucket h. If
@@ -487,22 +484,29 @@ func (m *metricMap) deleteByHashWithLabelValues(
 func (m *metricMap) deleteByHashWithLabelValuesLocked(
 	h uint64, lvs []string, curry []curriedLabelValue,
 ) bool {
-	metrics, ok := m.metrics[h]
-	if !ok {
+	node := m.metrics.load(h)
+	if node == nil {
 		return false
 	}
-
+	bucket, collision := node.value.(*metricTrieCollision)
+	if !collision {
+		if !matchLabelValues(node.values, lvs, curry) {
+			return false
+		}
+		m.metrics.Delete(h)
+		return true
+	}
+	metrics := bucket.metrics
 	i := findMetricWithLabelValues(metrics, lvs, curry)
 	if i >= len(metrics) {
 		return false
 	}
-
-	if len(metrics) > 1 {
-		old := metrics
-		m.metrics[h] = append(metrics[:i], metrics[i+1:]...)
-		old[len(old)-1] = metricWithLabelValues{}
+	if len(metrics) == 1 {
+		m.metrics.Delete(h)
 	} else {
-		delete(m.metrics, h)
+		bucket.metrics = append(metrics[:i], metrics[i+1:]...)
+		metrics[len(metrics)-1] = metricWithLabelValues{}
+		m.metrics.size--
 	}
 	return true
 }
@@ -521,21 +525,29 @@ func (m *metricMap) deleteByHashWithLabels(
 func (m *metricMap) deleteByHashWithLabelsLocked(
 	h uint64, labels Labels, curry []curriedLabelValue,
 ) bool {
-	metrics, ok := m.metrics[h]
-	if !ok {
+	node := m.metrics.load(h)
+	if node == nil {
 		return false
 	}
+	bucket, collision := node.value.(*metricTrieCollision)
+	if !collision {
+		if !matchLabels(m.desc, node.values, labels, curry) {
+			return false
+		}
+		m.metrics.Delete(h)
+		return true
+	}
+	metrics := bucket.metrics
 	i := findMetricWithLabels(m.desc, metrics, labels, curry)
 	if i >= len(metrics) {
 		return false
 	}
-
-	if len(metrics) > 1 {
-		old := metrics
-		m.metrics[h] = append(metrics[:i], metrics[i+1:]...)
-		old[len(old)-1] = metricWithLabelValues{}
+	if len(metrics) == 1 {
+		m.metrics.Delete(h)
 	} else {
-		delete(m.metrics, h)
+		bucket.metrics = append(metrics[:i], metrics[i+1:]...)
+		metrics[len(metrics)-1] = metricWithLabelValues{}
+		m.metrics.size--
 	}
 	return true
 }
@@ -547,20 +559,35 @@ func (m *metricMap) deleteByLabels(labels Labels, curry []curriedLabelValue) int
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 
-	var numDeleted int
+	return m.deleteMatching(func(metric metricWithLabelValues) bool {
+		return matchPartialLabels(m.desc, metric.values, labels, curry)
+	})
+}
 
-	for h, metrics := range m.metrics {
-		remaining := slices.DeleteFunc(metrics, func(metric metricWithLabelValues) bool {
-			return matchPartialLabels(m.desc, metric.values, labels, curry)
-		})
+// deleteMatching removes matching entries while holding the writer mutex.
+func (m *metricMap) deleteMatching(matches func(metricWithLabelValues) bool) int {
+	numDeleted := 0
+	for h, node := range m.allMetrics() {
+		bucket, collision := node.value.(*metricTrieCollision)
+		if !collision {
+			if matches(metricWithLabelValues{values: node.values, metric: node.metric()}) {
+				m.metrics.Delete(h)
+				numDeleted++
+			}
+			continue
+		}
+		metrics := bucket.metrics
+		remaining := slices.DeleteFunc(metrics, matches)
+		if len(remaining) == len(metrics) {
+			continue
+		}
 		numDeleted += len(metrics) - len(remaining)
 		if len(remaining) == 0 {
-			delete(m.metrics, h)
-		} else if len(remaining) < len(metrics) {
-			m.metrics[h] = remaining
+			m.metrics.Delete(h)
+		} else {
+			m.metrics.Store(h, remaining)
 		}
 	}
-
 	return numDeleted
 }
 
@@ -607,23 +634,27 @@ func isCurried(index int, curry []curriedLabelValue) bool {
 // getOrCreateMetricWithLabelValues retrieves the metric by hash and label value
 // or creates it and returns the new one.
 //
-// This function holds the mutex.
+// Misses, TTL lookups, and full-hash collisions acquire the mutex.
 func (m *metricMap) getOrCreateMetricWithLabelValues(
 	hash uint64, lvs []string, curry []curriedLabelValue,
 ) Metric {
-	m.mtx.RLock()
-	metric, ok := m.getMetricWithHashAndLabelValues(hash, lvs, curry)
-	if ok {
-		metric, ok = m.keepOrTouch(metric)
+	if m.ttl > 0 {
+		m.mtx.RLock()
 	}
-	m.mtx.RUnlock()
+	metric, ok := m.getMetricWithHashAndLabelValues(hash, lvs, curry, m.ttl <= 0)
+	if m.ttl > 0 {
+		if ok {
+			metric, ok = m.keepOrTouch(metric)
+		}
+		m.mtx.RUnlock()
+	}
 	if ok {
 		return metric
 	}
 
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
-	metric, ok = m.getMetricWithHashAndLabelValues(hash, lvs, curry)
+	metric, ok = m.getMetricWithHashAndLabelValues(hash, lvs, curry, false)
 	if ok {
 		if metric, ok = m.keepOrTouch(metric); ok {
 			return metric
@@ -632,30 +663,34 @@ func (m *metricMap) getOrCreateMetricWithLabelValues(
 	}
 	inlinedLVs := inlineLabelValues(lvs, curry)
 	metric = m.newMetric(inlinedLVs...)
-	m.metrics[hash] = append(m.metrics[hash], metricWithLabelValues{values: inlinedLVs, metric: metric})
+	m.metrics.appendMetric(hash, metricWithLabelValues{values: inlinedLVs, metric: metric})
 	return unwrapTTLMetric(metric)
 }
 
 // getOrCreateMetricWithLabels retrieves the metric by hash and label value
 // or creates it and returns the new one.
 //
-// This function holds the mutex.
+// Misses, TTL lookups, and full-hash collisions acquire the mutex.
 func (m *metricMap) getOrCreateMetricWithLabels(
 	hash uint64, labels Labels, curry []curriedLabelValue,
 ) Metric {
-	m.mtx.RLock()
-	metric, ok := m.getMetricWithHashAndLabels(hash, labels, curry)
-	if ok {
-		metric, ok = m.keepOrTouch(metric)
+	if m.ttl > 0 {
+		m.mtx.RLock()
 	}
-	m.mtx.RUnlock()
+	metric, ok := m.getMetricWithHashAndLabels(hash, labels, curry, m.ttl <= 0)
+	if m.ttl > 0 {
+		if ok {
+			metric, ok = m.keepOrTouch(metric)
+		}
+		m.mtx.RUnlock()
+	}
 	if ok {
 		return metric
 	}
 
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
-	metric, ok = m.getMetricWithHashAndLabels(hash, labels, curry)
+	metric, ok = m.getMetricWithHashAndLabels(hash, labels, curry, false)
 	if ok {
 		if metric, ok = m.keepOrTouch(metric); ok {
 			return metric
@@ -664,35 +699,43 @@ func (m *metricMap) getOrCreateMetricWithLabels(
 	}
 	lvs := extractLabelValues(m.desc, labels, curry)
 	metric = m.newMetric(lvs...)
-	m.metrics[hash] = append(m.metrics[hash], metricWithLabelValues{values: lvs, metric: metric})
+	m.metrics.appendMetric(hash, metricWithLabelValues{values: lvs, metric: metric})
 	return unwrapTTLMetric(metric)
 }
 
 // getMetricWithHashAndLabelValues gets a metric while handling possible
-// collisions in the hash space. Must be called while holding the read mutex.
+// collisions in the hash space. Collision arrays require m.mtx or lockCollision.
 func (m *metricMap) getMetricWithHashAndLabelValues(
-	h uint64, lvs []string, curry []curriedLabelValue,
+	h uint64, lvs []string, curry []curriedLabelValue, lockCollision bool,
 ) (Metric, bool) {
-	metrics, ok := m.metrics[h]
-	if ok {
-		if i := findMetricWithLabelValues(metrics, lvs, curry); i < len(metrics) {
-			return metrics[i].metric, true
-		}
+	node := m.metrics.load(h)
+	if node == nil {
+		return nil, false
 	}
+	if bucket, collision := node.value.(*metricTrieCollision); collision {
+		return m.collisionMetricWithLabelValues(bucket, lvs, curry, lockCollision)
+	} else if matchLabelValues(node.values, lvs, curry) {
+		return node.metric(), true
+	}
+
 	return nil, false
 }
 
 // getMetricWithHashAndLabels gets a metric while handling possible collisions in
-// the hash space. Must be called while holding read mutex.
+// the hash space. Collision arrays require m.mtx or lockCollision.
 func (m *metricMap) getMetricWithHashAndLabels(
-	h uint64, labels Labels, curry []curriedLabelValue,
+	h uint64, labels Labels, curry []curriedLabelValue, lockCollision bool,
 ) (Metric, bool) {
-	metrics, ok := m.metrics[h]
-	if ok {
-		if i := findMetricWithLabels(m.desc, metrics, labels, curry); i < len(metrics) {
-			return metrics[i].metric, true
-		}
+	node := m.metrics.load(h)
+	if node == nil {
+		return nil, false
 	}
+	if bucket, collision := node.value.(*metricTrieCollision); collision {
+		return m.collisionMetricWithLabels(bucket, labels, curry, lockCollision)
+	} else if matchLabels(m.desc, node.values, labels, curry) {
+		return node.metric(), true
+	}
+
 	return nil, false
 }
 
@@ -841,4 +884,36 @@ func constrainLabelValues(desc *Desc, lvs []string, curry []curriedLabelValue) [
 		iLVs++
 	}
 	return constrainedValues
+}
+
+func (m *metricMap) collisionMetricWithLabelValues(bucket *metricTrieCollision, lvs []string, curry []curriedLabelValue, lock bool) (Metric, bool) {
+	if lock {
+		m.mtx.RLock()
+	}
+	var metric Metric
+	i := findMetricWithLabelValues(bucket.metrics, lvs, curry)
+	ok := i < len(bucket.metrics)
+	if ok {
+		metric = bucket.metrics[i].metric
+	}
+	if lock {
+		m.mtx.RUnlock()
+	}
+	return metric, ok
+}
+
+func (m *metricMap) collisionMetricWithLabels(bucket *metricTrieCollision, labels Labels, curry []curriedLabelValue, lock bool) (Metric, bool) {
+	if lock {
+		m.mtx.RLock()
+	}
+	var metric Metric
+	i := findMetricWithLabels(m.desc, bucket.metrics, labels, curry)
+	ok := i < len(bucket.metrics)
+	if ok {
+		metric = bucket.metrics[i].metric
+	}
+	if lock {
+		m.mtx.RUnlock()
+	}
+	return metric, ok
 }
