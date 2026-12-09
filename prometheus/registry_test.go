@@ -944,6 +944,63 @@ func TestRegisterUnregisterCollector(t *testing.T) {
 	}
 }
 
+func TestRegistryUnregisterConcurrentInvariants(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "return_value"
+		if replace {
+			name = "descriptor_tracking"
+		}
+		t.Run(name, func(t *testing.T) {
+			for range 100 {
+				reg := prometheus.NewPedanticRegistry()
+				original := prometheus.NewCounter(prometheus.CounterOpts{Name: "unregister_shared", Help: "A shared descriptor."})
+				reg.MustRegister(original)
+				const workers = 16
+				start := make(chan struct{})
+				results := make(chan bool, workers)
+				var ready sync.WaitGroup
+				ready.Add(workers)
+				for range workers {
+					go func() {
+						ready.Done()
+						<-start
+						results <- reg.Unregister(original)
+					}()
+				}
+				ready.Wait()
+				close(start)
+				successes := 0
+				if <-results {
+					successes++
+				}
+				if replace {
+					replacement := prometheus.NewRegistry()
+					replacement.MustRegister(original, prometheus.NewCounter(prometheus.CounterOpts{Name: "unregister_other", Help: "Another descriptor."}))
+					reg.MustRegister(replacement)
+				}
+				for range workers - 1 {
+					if <-results {
+						successes++
+					}
+				}
+				if !replace && successes != 1 {
+					t.Fatalf("Unregister returned true %d times, want once", successes)
+				}
+				if replace {
+					if _, err := reg.Gather(); err != nil {
+						t.Fatalf("replacement collector lost its descriptors: %v", err)
+					}
+					overlapping := prometheus.NewRegistry()
+					overlapping.MustRegister(original, prometheus.NewCounter(prometheus.CounterOpts{Name: "unregister_third", Help: "A third descriptor."}))
+					if err := reg.Register(overlapping); err == nil {
+						t.Fatal("registered a collector with a descriptor still in use")
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestHistogramVecRegisterGatherConcurrency is an end-to-end test that
 // concurrently calls Observe on random elements of a HistogramVec while the
 // same HistogramVec is registered concurrently and the Gather method of the
