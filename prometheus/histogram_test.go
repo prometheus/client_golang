@@ -127,6 +127,48 @@ func BenchmarkHistogramWrite8(b *testing.B) {
 	benchmarkHistogramWrite(8, b)
 }
 
+func benchmarkNativeHistogramWrite(b *testing.B, values []float64) {
+	h := NewHistogram(HistogramOpts{
+		Name:                        "test_histogram",
+		Help:                        "helpless",
+		NativeHistogramBucketFactor: 1.1,
+	})
+	for _, v := range values {
+		h.Observe(v)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var m dto.Metric
+		if err := h.Write(&m); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkNativeHistogramWrite(b *testing.B) {
+	var positive, bothSigns []float64
+	for i := range 160 {
+		v := math.Pow(1.1, float64(i))
+		positive = append(positive, v)
+		if i%2 == 0 {
+			v = -v
+		}
+		bothSigns = append(bothSigns, v)
+	}
+
+	b.Run("5 buckets", func(b *testing.B) {
+		benchmarkNativeHistogramWrite(b, []float64{1, 2, 3, 4, 5})
+	})
+	b.Run("160 positive buckets", func(b *testing.B) {
+		benchmarkNativeHistogramWrite(b, positive)
+	})
+	b.Run("positive and negative buckets", func(b *testing.B) {
+		benchmarkNativeHistogramWrite(b, bothSigns)
+	})
+}
+
 func TestHistogramNonMonotonicBuckets(t *testing.T) {
 	testCases := map[string][]float64{
 		"not strictly monotonic":  {1, 2, 2, 3},
@@ -1150,6 +1192,81 @@ func TestNativeHistogramWidenZeroBucketConcurrentObserve(t *testing.T) {
 				check()
 			}
 		})
+	}
+}
+
+func TestMakeBucketsMatchesMap(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	for range 1000 {
+		var syncMap sync.Map
+		goMap := map[int]int64{}
+		for range rng.Intn(50) {
+			index, count := rng.Intn(200)-100, rng.Int63n(1000)
+			goMap[index] = count
+			syncMap.Store(index, &count)
+		}
+		wantSpans, wantDeltas := makeBucketsFromMap(goMap)
+		for _, size := range []int{0, len(goMap), 2 * len(goMap)} {
+			spans, deltas := makeBuckets(&syncMap, newNativeBuckets(size))
+			if !reflect.DeepEqual(spans, wantSpans) || !reflect.DeepEqual(deltas, wantDeltas) {
+				t.Fatalf("buckets %v: got spans %v deltas %v, want spans %v deltas %v", goMap, spans, deltas, wantSpans, wantDeltas)
+			}
+		}
+	}
+}
+
+func TestMakeBucketsFromMapLargeIndex(t *testing.T) {
+	if math.MaxInt == math.MaxInt32 {
+		t.Skip("int has 32 bits")
+	}
+	// Indexes above math.MaxInt32 do not fit in a sort key, so the buckets are
+	// sorted another way. The order must be the same.
+	first := math.MaxInt32
+	spans, deltas := makeBucketsFromMap(map[int]int64{first + 2: 7, first: 3, first + 1: 4})
+	wantSpans := []*dto.BucketSpan{{Offset: proto.Int32(math.MaxInt32), Length: proto.Uint32(3)}}
+	wantDeltas := []int64{3, 1, 3}
+	if !reflect.DeepEqual(spans, wantSpans) || !reflect.DeepEqual(deltas, wantDeltas) {
+		t.Fatalf("got spans %v deltas %v, want spans %v deltas %v", spans, deltas, wantSpans, wantDeltas)
+	}
+}
+
+func TestNativeHistogramWriteAfterWrite(t *testing.T) {
+	opts := HistogramOpts{
+		Name:                        "test_histogram",
+		Help:                        "helpless",
+		NativeHistogramBucketFactor: 1.1,
+	}
+	first := []float64{-300, -2, -1, 0, 1, 1.5, 2, 3, 100}
+	second := []float64{-1000, -1, 0.5, 2, 50, 7000}
+
+	write := func(h Histogram) *dto.Histogram {
+		t.Helper()
+		var m dto.Metric
+		if err := h.Write(&m); err != nil {
+			t.Fatal(err)
+		}
+		m.Histogram.CreatedTimestamp = nil
+		return m.Histogram
+	}
+
+	h := NewHistogram(opts)
+	for _, v := range first {
+		h.Observe(v)
+	}
+	got1, got2 := write(h), write(h)
+	if !proto.Equal(got1, got2) {
+		t.Fatalf("second write: got %v, want %v", got2, got1)
+	}
+	for _, v := range second {
+		h.Observe(v)
+	}
+
+	want := NewHistogram(opts)
+	for _, v := range append(first, second...) {
+		want.Observe(v)
+	}
+	if got, want := write(h), write(want); !proto.Equal(got, want) {
+		t.Fatalf("write after more observations: got %v, want %v", got, want)
 	}
 }
 
