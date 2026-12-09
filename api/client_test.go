@@ -42,6 +42,14 @@ func TestClientURL(t *testing.T) {
 		expected string
 	}{
 		{
+			address:  "http://localhost:9090/",
+			expected: "http://localhost:9090",
+		},
+		{
+			address:  "http://localhost:9090/tenant%2F///",
+			expected: "http://localhost:9090/tenant%2F",
+		},
+		{
 			address:  "http://localhost:9090/tenant%2Fone/",
 			endpoint: "/test/:param",
 			args:     map[string]string{"param": "a/b %"},

@@ -112,7 +112,8 @@ type httpClient struct {
 }
 
 func (c *httpClient) URL(ep string, args map[string]string) *url.URL {
-	components := strings.Split(path.Join(c.endpoint.EscapedPath(), (&url.URL{Path: ep}).EscapedPath()), "/")
+	base := strings.TrimRight(c.endpoint.EscapedPath(), "/")
+	components := strings.Split(path.Join(base, (&url.URL{Path: ep}).EscapedPath()), "/")
 	for i, component := range components {
 		if !strings.HasPrefix(component, ":") {
 			continue
