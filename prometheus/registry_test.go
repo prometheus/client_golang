@@ -798,6 +798,9 @@ func BenchmarkGatherMetricVec(b *testing.B) {
 			reg := prometheus.NewRegistry()
 			reg.MustRegister(vec)
 
+			if _, err := reg.Gather(); err != nil {
+				b.Fatal(err)
+			}
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := reg.Gather(); err != nil {
@@ -1513,10 +1516,15 @@ func ExampleRegistry_grouping() {
 }
 
 type customCollector struct {
+	desc        *prometheus.Desc
 	collectFunc func(ch chan<- prometheus.Metric)
 }
 
-func (co *customCollector) Describe(_ chan<- *prometheus.Desc) {}
+func (co *customCollector) Describe(ch chan<- *prometheus.Desc) {
+	if co.desc != nil {
+		ch <- co.desc
+	}
+}
 
 func (co *customCollector) Collect(ch chan<- prometheus.Metric) {
 	co.collectFunc(ch)
@@ -1893,6 +1901,9 @@ func BenchmarkGatherersGather(b *testing.B) {
 			reg2.MustRegister(newConstMetricsCollector("benchmark_gauge_two", n/2))
 			gatherers := prometheus.Gatherers{reg1, reg2}
 
+			if _, err := gatherers.Gather(); err != nil {
+				b.Fatal(err)
+			}
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := gatherers.Gather(); err != nil {
@@ -1980,6 +1991,338 @@ func TestGatherAlternatingRegistries(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("got %d metrics, want %d", got, tc.want)
 			}
+		}
+	}
+}
+
+// TestGatherChangingMetricCount checks that growing collections are not limited
+// and metrics are not retained after an error or a shrinking scrape.
+func TestGatherChangingMetricCount(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		checked, unchecked int
+	}{
+		{"checked", 1, 0},
+		{"unchecked", 0, 4},
+		{"single_unchecked", 0, 1},
+		{"mixed", 1, 1},
+		{"multiple_checked", 4, 0},
+		{"multiple_mixed", 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			count := 0
+			fail := false
+			unregistered := false
+			collectors := tc.checked + tc.unchecked
+			for i := range collectors {
+				desc := prometheus.NewDesc(fmt.Sprintf("changing_%d", i), "help", []string{"id"}, nil)
+				c := &customCollector{collectFunc: func(ch chan<- prometheus.Metric) {
+					collectDesc := desc
+					if unregistered {
+						collectDesc = prometheus.NewDesc(fmt.Sprintf("unregistered_%d", i), "help", []string{"id"}, nil)
+					}
+					for j := range count {
+						ch <- prometheus.MustNewConstMetric(collectDesc, prometheus.GaugeValue, float64(j), strconv.Itoa(j))
+					}
+					if fail {
+						panic("collection failed")
+					}
+				}}
+				if i < tc.checked {
+					c.desc = desc
+				}
+				reg.MustRegister(c)
+			}
+			for _, step := range []struct {
+				count        int
+				fail         bool
+				unregistered bool
+			}{{1, false, false}, {1001, true, false}, {10, false, true}, {0, false, false}, {1, false, false}} {
+				count, fail, unregistered = step.count, step.fail, step.unregistered
+				mfs, err := reg.Gather()
+				if fail {
+					if err == nil || !strings.Contains(err.Error(), "collection failed") {
+						t.Fatalf("expected collection panic, got %v", err)
+					}
+				} else if unregistered && tc.checked > 0 {
+					if err == nil || !strings.Contains(err.Error(), "unregistered descriptor") {
+						t.Fatalf("expected unregistered descriptor error, got %v", err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				got := 0
+				for _, mf := range mfs {
+					for _, m := range mf.Metric {
+						id, err := strconv.Atoi(m.GetLabel()[0].GetValue())
+						if err != nil || id >= count || m.GetGauge().GetValue() != float64(id) {
+							t.Fatalf("unexpected metric after count=%d: %v", count, m)
+						}
+						got++
+					}
+				}
+				want := collectors * count
+				if unregistered && tc.checked > 0 {
+					want -= tc.checked * count
+				}
+				if got != want {
+					t.Fatalf("got %d metrics, want %d", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestGatherStartsBlockedCollectors(t *testing.T) {
+	for _, mode := range []string{"checked", "unchecked", "mixed"} {
+		t.Run(mode, func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			defer close(release)
+			for i := range cap(entered) {
+				desc := prometheus.NewDesc(fmt.Sprintf("blocked_%d", i), "help", nil, nil)
+				written := make(chan struct{})
+				releaseWrite := make(chan struct{})
+				close(releaseWrite)
+				metric := &blockingWriteMetric{
+					desc:    prometheus.NewDesc(fmt.Sprintf("unregistered_blocked_%d", i), "help", nil, nil),
+					entered: written, enterOnce: &sync.Once{}, release: releaseWrite,
+				}
+				c := &customCollector{collectFunc: func(ch chan<- prometheus.Metric) {
+					entered <- struct{}{}
+					<-release
+					ch <- metric
+					// Keep both channels open until Gather has received each metric.
+					<-written
+				}}
+				if mode == "checked" || mode == "mixed" && i == 0 {
+					c.desc = desc
+				}
+				reg.MustRegister(c)
+			}
+			type gatherResult struct {
+				mfs []*dto.MetricFamily
+				err error
+			}
+			done := make(chan gatherResult, 1)
+			go func() {
+				mfs, err := reg.Gather()
+				done <- gatherResult{mfs, err}
+			}()
+			for range cap(entered) {
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Gather did not start all blocked collectors")
+				}
+			}
+			// Both collectors are running before either is allowed to emit a metric.
+			for range cap(entered) {
+				release <- struct{}{}
+			}
+			select {
+			case res := <-done:
+				if mode == "unchecked" {
+					if res.err != nil {
+						t.Fatal(res.err)
+					}
+				} else if res.err == nil || !strings.Contains(res.err.Error(), "unregistered descriptor") {
+					t.Fatalf("expected unregistered descriptor error, got %v", res.err)
+				}
+				want := cap(entered)
+				switch mode {
+				case "checked":
+					want = 0
+				case "mixed":
+					want--
+				}
+				if len(res.mfs) != want {
+					t.Fatalf("got %d metric families, want %d", len(res.mfs), want)
+				}
+				for _, mf := range res.mfs {
+					if len(mf.Metric) != 1 || mf.Metric[0].GetGauge().GetValue() != 1 {
+						t.Fatalf("unexpected metrics: %v", mf)
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Gather did not finish after releasing collectors")
+			}
+		})
+	}
+}
+
+func TestGatherSmallRegistryAllocations(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	gauges := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "small_gauge", Help: "help"}, []string{"id"})
+	for i := range 10 {
+		gauges.WithLabelValues(strconv.Itoa(i)).Set(float64(i))
+	}
+	reg.MustRegister(gauges)
+	if _, err := reg.Gather(); err != nil {
+		t.Fatal(err)
+	}
+	result := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			mfs, err := reg.Gather()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if len(mfs) != 1 || len(mfs[0].Metric) != 10 {
+				t.Errorf("expected ten gauges, got %v", mfs)
+				return
+			}
+			for _, m := range mfs[0].Metric {
+				id, err := strconv.Atoi(m.GetLabel()[0].GetValue())
+				if err != nil || m.GetGauge().GetValue() != float64(id) {
+					t.Errorf("unexpected gauge: %v", m)
+					return
+				}
+			}
+		}
+	})
+	if result.AllocedBytesPerOp() > 12<<10 {
+		t.Fatalf("Gather allocated %d bytes per scrape, want at most %d", result.AllocedBytesPerOp(), 12<<10)
+	}
+}
+
+type panicWriteMetric struct {
+	prometheus.Metric
+}
+
+func (panicWriteMetric) Write(*dto.Metric) error { panic("metric write panic") }
+
+func TestGatherDrainsAfterWritePanic(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		checked   bool
+		unchecked bool
+		panicSide string
+	}{
+		{"checked", true, false, "checked"},
+		{"unchecked", false, true, "unchecked"},
+		{"mixed_checked_panic", true, true, "checked"},
+		{"mixed_unchecked_panic", true, true, "unchecked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			panicking, emit := false, true
+			done := make(chan struct{}, 2)
+			owners := 0
+			for _, side := range []string{"checked", "unchecked"} {
+				if side == "checked" && !tc.checked || side == "unchecked" && !tc.unchecked {
+					continue
+				}
+				owners++
+				desc := prometheus.NewDesc("panic_write_"+side, "help", []string{"id"}, nil)
+				c := &customCollector{collectFunc: func(ch chan<- prometheus.Metric) {
+					defer func() { done <- struct{}{} }()
+					if !emit {
+						return
+					}
+					m := prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1, "first")
+					if panicking && side == tc.panicSide {
+						ch <- panicWriteMetric{m}
+						// Keep sending past the channel buffer after the Write panic.
+						for i := range 2001 {
+							ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1, strconv.Itoa(i))
+						}
+						return
+					}
+					ch <- m
+				}}
+				if side == "checked" {
+					c.desc = desc
+				}
+				reg.MustRegister(c)
+			}
+			checkGather := func(want int) {
+				t.Helper()
+				mfs, err := reg.Gather()
+				if err != nil || len(mfs) != want {
+					t.Fatalf("expected %d metric families, got %v, %v", want, mfs, err)
+				}
+				for _, mf := range mfs {
+					if len(mf.Metric) != 1 || mf.Metric[0].GetGauge().GetValue() != 1 {
+						t.Fatalf("unexpected metrics: %v", mf)
+					}
+				}
+				for range owners {
+					<-done
+				}
+			}
+			checkGather(owners)
+			panicking = true
+			returned := make(chan any, 1)
+			go func() {
+				defer func() { returned <- recover() }()
+				_, _ = reg.Gather()
+			}()
+			select {
+			case got := <-returned:
+				if got != "metric write panic" {
+					t.Fatalf("expected Write panic, got %v", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Gather did not propagate the Write panic")
+			}
+			for range owners {
+				select {
+				case <-done:
+				default:
+					t.Fatal("Gather returned before draining the collector")
+				}
+			}
+			panicking = false
+			checkGather(owners)
+			emit = false
+			checkGather(0)
+		})
+	}
+}
+
+// BenchmarkGatherChangingMetricCount alternates one metric and n metrics per
+// collector on the same registry. Each iteration includes both scrapes.
+func BenchmarkGatherChangingMetricCount(b *testing.B) {
+	for _, mode := range []string{"checked", "unchecked", "mixed"} {
+		for _, n := range []int{10, 1000, 10000} {
+			b.Run(fmt.Sprintf("%s/metrics=%d", mode, n), func(b *testing.B) {
+				reg := prometheus.NewRegistry()
+				small := true
+				for i := range 2 {
+					vec := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+						Name: fmt.Sprintf("changing_gauge_%d", i), Help: "help",
+					}, []string{"id"})
+					for j := range n {
+						vec.WithLabelValues(strconv.Itoa(j)).Set(float64(j))
+					}
+					one := vec.WithLabelValues("0")
+					c := &customCollector{collectFunc: func(ch chan<- prometheus.Metric) {
+						if small {
+							ch <- one
+							return
+						}
+						vec.Collect(ch)
+					}}
+					if mode == "checked" || mode == "mixed" && i == 0 {
+						c.desc = one.Desc()
+					}
+					reg.MustRegister(c)
+				}
+				if _, err := reg.Gather(); err != nil {
+					b.Fatal(err)
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					for _, small = range []bool{true, false} {
+						if _, err := reg.Gather(); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			})
 		}
 	}
 }
