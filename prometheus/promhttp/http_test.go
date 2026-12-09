@@ -679,7 +679,6 @@ func TestHandlerWithLongUnit(t *testing.T) {
 
 	expectedOpenMetricsOutput := `# HELP test_metric Test metric with a very long unit.
 # TYPE test_metric counter
-# UNIT test_metric ` + longUnit + `
 test_metric_total 1.0
 # EOF
 `
@@ -711,7 +710,6 @@ func TestHandlerWithEmojiUnit(t *testing.T) {
 
 	expectedOpenMetricsOutput := `# HELP rocket_launches Total rocket launches with emoji unit.
 # TYPE rocket_launches counter
-# UNIT rocket_launches ` + emojiUnit + `
 rocket_launches_total 3.0
 # EOF
 `
@@ -725,6 +723,58 @@ rocket_launches_total 3.0
 
 	if got := writer.Body.String(); got != expectedOpenMetricsOutput {
 		t.Errorf("expected body:\n%s\ngot:\n%s", expectedOpenMetricsOutput, got)
+	}
+}
+
+func TestHandlerUnitWithDifferentOpenMetricsVersions(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	counter := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "http_requests_total",
+		Help: "Requests.",
+		Unit: "seconds",
+	})
+	reg.MustRegister(counter)
+	counter.Inc()
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each scrape receives the same family to catch in-place mutation.
+	gatherer := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) { return families, nil })
+	handler := HandlerFor(gatherer, HandlerOpts{
+		AcceptedFormats: []expfmt.Format{
+			expfmt.FmtOpenMetrics_0_0_1, expfmt.FmtOpenMetrics_1_0_0, expfmt.FmtOpenMetrics_2_0_0,
+		},
+	})
+
+	for _, tt := range []struct {
+		version  string
+		wantUnit bool
+	}{
+		{version: "0.0.1"},
+		{version: "1.0.0"},
+		{version: "2.0.0", wantUnit: true},
+	} {
+		t.Run(tt.version, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set(acceptHeader, "application/openmetrics-text;version="+tt.version)
+			handler.ServeHTTP(w, req)
+			if got := expfmt.Format(w.Header().Get(contentTypeHeader)).Version(); got != tt.version {
+				t.Fatalf("negotiated version %q, want %q", got, tt.version)
+			}
+			body := w.Body.String()
+			if got := strings.Contains(body, "# UNIT "); got != tt.wantUnit {
+				t.Errorf("unit present = %t, want %t in:\n%s", got, tt.wantUnit, body)
+			}
+			if !strings.Contains(body, "http_requests_total 1.0") {
+				t.Errorf("missing counter sample in:\n%s", body)
+			}
+			if got := families[0].GetUnit(); got != "seconds" {
+				t.Errorf("gathered unit changed to %q", got)
+			}
+		})
 	}
 }
 

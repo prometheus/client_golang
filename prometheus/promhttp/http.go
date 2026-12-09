@@ -39,12 +39,14 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/client_golang/internal/github.com/golang/gddo/httputil"
 	"github.com/prometheus/client_golang/prometheus"
@@ -400,15 +402,17 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 			}
 		}
 
-		shouldTruncExemplars := isOpenMetrics1(contentType)
+		legacyOpenMetrics := isOpenMetrics1(contentType)
+		escapingScheme := contentType.ToEscapingScheme()
 		for _, mf := range mfs {
 			if metricFilter != nil {
 				if _, ok := metricFilter[mf.GetName()]; !ok {
 					continue
 				}
 			}
-			if shouldTruncExemplars {
+			if legacyOpenMetrics {
 				mf = truncateMetricFamilyExemplars(mf, openMetrics1ExemplarMaxRunes)
+				mf = omitNonSuffixUnit(mf, escapingScheme)
 			}
 			if handleError(enc.Encode(mf)) {
 				return
@@ -619,6 +623,9 @@ type HandlerOpts struct {
 	// (which changes the identity of the resulting series on the Prometheus
 	// server).
 	//
+	// In OpenMetrics 0.0.1 and 1.0.0, units that are not an underscore-delimited
+	// suffix of the exposed metric family name are omitted so the scrape remains valid.
+	//
 	// Note that setting AcceptedFormats overrides this option.
 	EnableOpenMetrics bool
 	// EnableOpenMetricsTextCreatedSamples specifies if this handler should add, extra, synthetic
@@ -715,6 +722,35 @@ func isOpenMetrics1(format expfmt.Format) bool {
 	}
 	v := format.Version()
 	return v == expfmt.OpenMetricsVersion_1_0_0 || v == expfmt.OpenMetricsVersion_0_0_1 || v == ""
+}
+
+// omitNonSuffixUnit removes invalid UNIT metadata for OpenMetrics 0.0.1 and 1.0.0
+// without mutating the gathered family, which can be shared with other scrapes.
+func omitNonSuffixUnit(mf *dto.MetricFamily, scheme model.EscapingScheme) *dto.MetricFamily {
+	unit := mf.GetUnit()
+	if unit == "" {
+		return mf
+	}
+
+	name := mf.GetName()
+	// Match the encoder's escaping and counter suffix removal before checking the name.
+	if scheme != model.NoEscaping && !model.LegacyValidation.IsValidMetricName(name) {
+		name = model.EscapeName(name, scheme)
+	}
+	if mf.GetType() == dto.MetricType_COUNTER {
+		name = strings.TrimSuffix(name, "_total")
+	}
+	i := len(name) - len(unit) - 1
+	if i >= 0 && name[i] == '_' && name[i+1:] == unit {
+		return mf
+	}
+
+	return &dto.MetricFamily{
+		Name:   mf.Name,
+		Help:   mf.Help,
+		Type:   mf.Type,
+		Metric: mf.Metric,
+	}
 }
 
 // truncateMetricFamilyExemplars returns a shallow copy of mf with exemplar label
