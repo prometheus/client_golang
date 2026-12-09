@@ -15,12 +15,12 @@
 package promlint
 
 import (
-	"errors"
 	"io"
 	"sort"
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 )
 
 // A Linter is a Prometheus metrics linter.  It identifies issues with metric
@@ -68,18 +68,13 @@ func (l *Linter) Lint() ([]Problem, error) {
 	var problems []Problem
 
 	if l.r != nil {
-		d := expfmt.NewDecoder(l.r, expfmt.NewFormat(expfmt.TypeTextPlain))
-
-		mf := &dto.MetricFamily{}
-		for {
-			if err := d.Decode(mf); err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-
-				return nil, err
-			}
-
+		// UTF8Validation accepts quoted UTF-8 metric and label names.
+		tp := expfmt.NewTextParser(model.UTF8Validation)
+		parsed, err := tp.TextToMetricFamilies(l.r)
+		if err != nil {
+			return nil, err
+		}
+		for _, mf := range parsed {
 			problems = append(problems, l.lint(mf)...)
 		}
 	}
