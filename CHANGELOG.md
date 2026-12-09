@@ -9,6 +9,7 @@
 * [BUGFIX] promlint: `New` now accepts quoted UTF-8 metric and label names in the text input instead of failing with an invalid name error. #2260
 * [BUGFIX] prometheus: `NewSummary` and `SummaryVec` now panic when a summary with `Objectives` has a `MaxAge` shorter than `AgeBuckets` nanoseconds, instead of hanging forever in the first `Observe` or `Write`. #2274
 * [BUGFIX] promlint: The duplicate metric check now also reports metrics whose labels are equal but listed in a different order, or differ only by labels with an empty value. #2233
+* [BUGFIX] promhttp: `InstrumentRoundTripperCounter` and `InstrumentRoundTripperDuration` now report a client request with an empty method as `get` in the `method` label. Before, it was reported as `unknown`. #2259
 
 ## 1.24.1 / 2026-07-23
 
