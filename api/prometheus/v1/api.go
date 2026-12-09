@@ -1038,7 +1038,8 @@ type apiResponse struct {
 }
 
 func apiError(code int) bool {
-	// These are the codes that Prometheus sends when it returns an error.
+	// These are the codes that Prometheus sends for bad requests and for
+	// failed query executions.
 	return code == http.StatusUnprocessableEntity || code == http.StatusBadRequest
 }
 
@@ -1066,21 +1067,19 @@ func (h *apiClientImpl) Do(ctx context.Context, req *http.Request, into any) (*h
 
 	// Error response code, always return an error.
 	if code/100 != 2 {
-		// Generic HTTP error.
-		if !apiError(code) {
-			errorType, errorMsg := errorTypeAndMsgFor(resp)
-			return resp, nil, nil, &Error{
-				Type:   errorType,
-				Msg:    errorMsg,
-				Detail: string(body),
-			}
-		}
+		errorType, errorMsg := errorTypeAndMsgFor(resp)
 
 		// API response error.
 		// Decode to get warnings, info, errorType/error, ignoring `into` object.
 		result := apiResponse{Data: &gojson.RawMessage{}}
-		if jsonErr := gojson.Unmarshal(body, &result); jsonErr != nil {
-			errorType, errorMsg := errorTypeAndMsgFor(resp)
+		jsonErr := gojson.Unmarshal(body, &result)
+		// Prometheus sends API errors with codes other than 400 and 422,
+		// too, for example 503 for a timeout or 500 for an internal error.
+		// For those codes, only use the body if it is an API error, so that
+		// the body of another HTTP error, for example from a proxy, is kept
+		// as the detail.
+		if jsonErr != nil || (!apiError(code) && result.Status != "error") {
+			// Generic HTTP error.
 			return resp, nil, nil, &Error{
 				Type:   errorType,
 				Msg:    errorMsg,
@@ -1095,10 +1094,10 @@ func (h *apiClientImpl) Do(ctx context.Context, req *http.Request, into any) (*h
 		}
 		// Match errorTypeAndMsgFor() if errorType/error message is unset in response.
 		if result.ErrorType == "" {
-			result.ErrorType = ErrClient
+			result.ErrorType = errorType
 		}
 		if result.Error == "" {
-			result.Error = fmt.Sprintf("client error: %d", code)
+			result.Error = errorMsg
 		}
 		return resp, result.Warnings, result.Infos, &Error{
 			Type: result.ErrorType,
