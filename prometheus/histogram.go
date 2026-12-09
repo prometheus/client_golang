@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -877,8 +878,14 @@ func (h *histogram) Write(out *dto.Metric) error {
 		zeroBucket := atomic.LoadUint64(&coldCounts.nativeHistogramZeroBucket)
 
 		his.ZeroCount = new(zeroBucket)
-		his.NegativeSpan, his.NegativeDelta = makeBuckets(&coldCounts.nativeHistogramBucketsNegative)
-		his.PositiveSpan, his.PositiveDelta = makeBuckets(&coldCounts.nativeHistogramBucketsPositive)
+		// nativeHistogramBucketsNumber counts the buckets of both signs.
+		// makeBuckets uses b only while it runs, so both signs share it.
+		var b nativeBuckets
+		if n := atomic.LoadUint32(&coldCounts.nativeHistogramBucketsNumber); n > 0 {
+			b = newNativeBuckets(int(n))
+		}
+		his.NegativeSpan, his.NegativeDelta = makeBuckets(&coldCounts.nativeHistogramBucketsNegative, b)
+		his.PositiveSpan, his.PositiveDelta = makeBuckets(&coldCounts.nativeHistogramBucketsPositive, b)
 
 		// Add a no-op span to a histogram without observations and with
 		// a zero threshold of zero. Otherwise, a native histogram would
@@ -1527,21 +1534,72 @@ func pickSchema(bucketFactor float64) int32 {
 	}
 }
 
-func makeBuckets(buckets *sync.Map) ([]*dto.BucketSpan, []int64) {
-	var ii []int
-	buckets.Range(func(k, _ any) bool {
-		ii = append(ii, k.(int))
+// nativeBuckets holds the indexes and the counts of native histogram
+// buckets. keys[i] is the index of the bucket with the count counts[i], until
+// sort packs the keys.
+type nativeBuckets struct {
+	keys   []int64
+	counts []int64
+}
+
+// newNativeBuckets returns nativeBuckets with room for n buckets in one
+// allocation.
+func newNativeBuckets(n int) nativeBuckets {
+	buf := make([]int64, 2*n)
+	return nativeBuckets{keys: buf[:0:n], counts: buf[n:n]}
+}
+
+func (b *nativeBuckets) add(index int, count int64) {
+	b.keys = append(b.keys, int64(index))
+	b.counts = append(b.counts, count)
+}
+
+// sort orders the buckets by index. If every index fits in 32 bits, sort
+// puts the position of each bucket in the low 32 bits of its key and sorts
+// the keys alone with slices.Sort, which is about twice as fast as a sort
+// that compares through a function. It then returns true. Otherwise it sorts
+// keys and counts together and returns false.
+func (b nativeBuckets) sort() bool {
+	for _, key := range b.keys {
+		if key < math.MinInt32 || key > math.MaxInt32 {
+			sort.Sort(b)
+			return false
+		}
+	}
+	for pos, key := range b.keys {
+		b.keys[pos] = key<<32 | int64(pos)
+	}
+	slices.Sort(b.keys)
+	return true
+}
+
+func (b nativeBuckets) Len() int           { return len(b.keys) }
+func (b nativeBuckets) Less(i, j int) bool { return b.keys[i] < b.keys[j] }
+func (b nativeBuckets) Swap(i, j int) {
+	b.keys[i], b.keys[j] = b.keys[j], b.keys[i]
+	b.counts[i], b.counts[j] = b.counts[j], b.counts[i]
+}
+
+// makeBuckets returns the spans and deltas of buckets. It collects the
+// buckets in b and does not keep b.
+func makeBuckets(buckets *sync.Map, b nativeBuckets) ([]*dto.BucketSpan, []int64) {
+	buckets.Range(func(k, v any) bool {
+		b.add(k.(int), atomic.LoadInt64(v.(*int64)))
 		return true
 	})
-	sort.Ints(ii)
+	return makeSpansAndDeltas(b)
+}
 
-	if len(ii) == 0 {
+// makeSpansAndDeltas returns the spans and deltas of b in index order.
+func makeSpansAndDeltas(b nativeBuckets) ([]*dto.BucketSpan, []int64) {
+	if len(b.keys) == 0 {
 		return nil, nil
 	}
+	packed := b.sort()
 
 	var (
 		spans     []*dto.BucketSpan
-		deltas    []int64
+		deltas    = make([]int64, 0, len(b.keys))
 		prevCount int64
 		nextI     int
 	)
@@ -1552,9 +1610,11 @@ func makeBuckets(buckets *sync.Map) ([]*dto.BucketSpan, []int64) {
 		prevCount = count
 	}
 
-	for n, i := range ii {
-		v, _ := buckets.Load(i)
-		count := atomic.LoadInt64(v.(*int64))
+	for n, key := range b.keys {
+		i, count := int(key), b.counts[n]
+		if packed {
+			i, count = int(key>>32), b.counts[key&math.MaxUint32]
+		}
 		// Multiple spans with only small gaps in between are probably
 		// encoded more efficiently as one larger span with a few empty
 		// buckets. Needs some research to find the sweet spot. For now,
@@ -2057,53 +2117,9 @@ func (h *constNativeHistogram) Write(out *dto.Metric) error {
 }
 
 func makeBucketsFromMap(buckets map[int]int64) ([]*dto.BucketSpan, []int64) {
-	if len(buckets) == 0 {
-		return nil, nil
+	b := newNativeBuckets(len(buckets))
+	for k, v := range buckets {
+		b.add(k, v)
 	}
-	var ii []int
-	for k := range buckets {
-		ii = append(ii, k)
-	}
-	sort.Ints(ii)
-
-	var (
-		spans     []*dto.BucketSpan
-		deltas    []int64
-		prevCount int64
-		nextI     int
-	)
-
-	appendDelta := func(count int64) {
-		*spans[len(spans)-1].Length++
-		deltas = append(deltas, count-prevCount)
-		prevCount = count
-	}
-
-	for n, i := range ii {
-		count := buckets[i]
-		// Multiple spans with only small gaps in between are probably
-		// encoded more efficiently as one larger span with a few empty
-		// buckets. Needs some research to find the sweet spot. For now,
-		// we assume that gaps of one or two buckets should not create
-		// a new span.
-		iDelta := int32(i - nextI)
-		if n == 0 || iDelta > 2 {
-			// We have to create a new span, either because we are
-			// at the very beginning, or because we have found a gap
-			// of more than two buckets.
-			spans = append(spans, &dto.BucketSpan{
-				Offset: new(iDelta),
-				Length: proto.Uint32(0),
-			})
-		} else {
-			// We have found a small gap (or no gap at all).
-			// Insert empty buckets as needed.
-			for range iDelta {
-				appendDelta(0)
-			}
-		}
-		appendDelta(count)
-		nextI = i + 1
-	}
-	return spans, deltas
+	return makeSpansAndDeltas(b)
 }
