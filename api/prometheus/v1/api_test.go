@@ -712,7 +712,7 @@ func TestAPIs(t *testing.T) {
 				"startTime":           "2020-05-18T15:52:53.4503113Z",
 				"CWD":                 "/prometheus",
 				"hostname":            "prometheus-host",
-				"serverTime":          "2020-05-18T15:52:53.4503113Z",
+				"serverTime":          "2020-05-18T15:53:05Z",
 				"reloadConfigSuccess": true,
 				"lastConfigTime":      "2020-05-18T15:52:56Z",
 				"corruptionCount":     0,
@@ -727,13 +727,43 @@ func TestAPIs(t *testing.T) {
 				StartTime:           time.Date(2020, 5, 18, 15, 52, 53, 450311300, time.UTC),
 				CWD:                 "/prometheus",
 				Hostname:            "prometheus-host",
-				ServerTime:          time.Date(2020, 5, 18, 15, 52, 53, 450311300, time.UTC),
+				ServerTime:          time.Date(2020, 5, 18, 15, 53, 5, 0, time.UTC),
 				ReloadConfigSuccess: true,
 				LastConfigTime:      time.Date(2020, 5, 18, 15, 52, 56, 0, time.UTC),
 				CorruptionCount:     0,
 				GoroutineCount:      217,
 				GOMAXPROCS:          2,
 				GOMEMLIMIT:          math.MaxInt64,
+				GOGC:                "100",
+				GODEBUG:             "allocfreetrace",
+				StorageRetention:    "1d",
+			},
+		},
+
+		{
+			do:        doRuntimeinfo(),
+			reqMethod: "GET",
+			reqPath:   "/api/v1/status/runtimeinfo",
+			inRes: map[string]any{
+				"startTime":           "2020-05-18T15:52:53.4503113Z",
+				"CWD":                 "/prometheus",
+				"reloadConfigSuccess": true,
+				"lastConfigTime":      "2020-05-18T15:52:56Z",
+				"corruptionCount":     0,
+				"goroutineCount":      217,
+				"GOMAXPROCS":          2,
+				"GOGC":                "100",
+				"GODEBUG":             "allocfreetrace",
+				"storageRetention":    "1d",
+			},
+			res: RuntimeinfoResult{
+				StartTime:           time.Date(2020, 5, 18, 15, 52, 53, 450311300, time.UTC),
+				CWD:                 "/prometheus",
+				ReloadConfigSuccess: true,
+				LastConfigTime:      time.Date(2020, 5, 18, 15, 52, 56, 0, time.UTC),
+				CorruptionCount:     0,
+				GoroutineCount:      217,
+				GOMAXPROCS:          2,
 				GOGC:                "100",
 				GODEBUG:             "allocfreetrace",
 				StorageRetention:    "1d",
@@ -2273,40 +2303,5 @@ func TestDoGetFallback(t *testing.T) {
 	}
 	if resp.Values != v.Encode() {
 		t.Fatalf("Mismatch in values")
-	}
-}
-
-// TestRuntimeinfoResultDecoding verifies that the fields Prometheus serves for
-// /api/v1/status/runtimeinfo decode into RuntimeinfoResult.
-func TestRuntimeinfoResultDecoding(t *testing.T) {
-	body := []byte(`{
-		"startTime":           "2020-05-18T15:52:53.4503113Z",
-		"CWD":                 "/prometheus",
-		"hostname":            "prometheus-host",
-		"serverTime":          "2020-05-18T15:52:53.4503113Z",
-		"reloadConfigSuccess": true,
-		"lastConfigTime":      "2020-05-18T15:52:56Z",
-		"corruptionCount":     0,
-		"goroutineCount":      217,
-		"GOMAXPROCS":          2,
-		"GOMEMLIMIT":          9223372036854775807,
-		"GOGC":                "100",
-		"GODEBUG":             "allocfreetrace",
-		"storageRetention":    "1d"
-	}`)
-
-	var result RuntimeinfoResult
-	if err := gojson.Unmarshal(body, &result); err != nil {
-		t.Fatalf("unexpected error decoding runtime info: %v", err)
-	}
-
-	if got, want := result.Hostname, "prometheus-host"; got != want {
-		t.Errorf("got hostname %q, want %q", got, want)
-	}
-	if got, want := result.ServerTime, time.Date(2020, 5, 18, 15, 52, 53, 450311300, time.UTC); !got.Equal(want) {
-		t.Errorf("got serverTime %s, want %s", got, want)
-	}
-	if got, want := result.GOMEMLIMIT, int64(math.MaxInt64); got != want {
-		t.Errorf("got GOMEMLIMIT %d, want %d", got, want)
 	}
 }
