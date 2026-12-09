@@ -121,6 +121,41 @@ sample{service="test"} 1
 `,
 		},
 		{
+			name: "summary",
+			new: func(ttl time.Duration) *prometheus.MetricVec {
+				vec := prometheus.V2.NewSummaryVec(prometheus.SummaryVecOpts{
+					SummaryOpts: prometheus.SummaryOpts{Name: "sample", Help: "help", ConstLabels: prometheus.Labels{"service": "test"}},
+					TTL:         ttl,
+				})
+				vec.WithLabelValues().Observe(1)
+				return vec.MetricVec
+			},
+			want: `
+# HELP sample help
+# TYPE sample summary
+sample_sum{service="test"} 1
+sample_count{service="test"} 1
+`,
+		},
+		{
+			name: "summary with objectives",
+			new: func(ttl time.Duration) *prometheus.MetricVec {
+				vec := prometheus.V2.NewSummaryVec(prometheus.SummaryVecOpts{
+					SummaryOpts: prometheus.SummaryOpts{Name: "sample", Help: "help", ConstLabels: prometheus.Labels{"service": "test"}, Objectives: map[float64]float64{0.5: 0.05}},
+					TTL:         ttl,
+				})
+				vec.WithLabelValues().Observe(1)
+				return vec.MetricVec
+			},
+			want: `
+# HELP sample help
+# TYPE sample summary
+sample{service="test",quantile="0.5"} 1
+sample_sum{service="test"} 1
+sample_count{service="test"} 1
+`,
+		},
+		{
 			name: "histogram",
 			new: func(ttl time.Duration) *prometheus.MetricVec {
 				vec := prometheus.V2.NewHistogramVec(prometheus.HistogramVecOpts{
