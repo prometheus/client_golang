@@ -96,8 +96,6 @@ func NewClient(cfg Config) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	u.Path = strings.TrimRight(u.Path, "/")
-
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -114,18 +112,21 @@ type httpClient struct {
 }
 
 func (c *httpClient) URL(ep string, args map[string]string) *url.URL {
-	components := strings.Split(path.Join(c.endpoint.Path, ep), "/")
+	base := strings.TrimRight(c.endpoint.EscapedPath(), "/")
+	components := strings.Split(path.Join(base, (&url.URL{Path: ep}).EscapedPath()), "/")
 	for i, component := range components {
 		if !strings.HasPrefix(component, ":") {
 			continue
 		}
 		if val, ok := args[component[1:]]; ok {
-			components[i] = val
+			components[i] = (&url.URL{Path: val}).EscapedPath()
 		}
 	}
 
 	u := *c.endpoint
-	u.Path = strings.Join(components, "/")
+	u.RawPath = strings.Join(components, "/")
+	// Every component comes from EscapedPath, so unescaping cannot fail.
+	u.Path, _ = url.PathUnescape(u.RawPath)
 
 	return &u
 }
