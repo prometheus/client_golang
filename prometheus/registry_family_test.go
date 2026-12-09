@@ -218,6 +218,56 @@ func TestGatherReturnsDistinctMetricFamilies(t *testing.T) {
 // TestGatherReleasesUnretainedFamilyStorage checks that a retained field or small
 // family does not keep another family's variable-sized metric slice alive.
 func TestGatherReleasesUnretainedFamilyStorage(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		limit int
+	}{{"type", 16}, {"value", 128}} {
+		t.Run("scalar backing/"+tc.field, func(t *testing.T) {
+			gather := func() (any, []weak.Pointer[dto.MetricType], []weak.Pointer[float64]) {
+				reg := prometheus.NewRegistry()
+				for i := range 4096 {
+					reg.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: fmt.Sprintf("scalar_%04d", i), Help: "A gauge."}))
+				}
+				// Warm the metric-count hint so gauge values use full batches.
+				if _, err := reg.Gather(); err != nil {
+					t.Fatal(err)
+				}
+				families, err := reg.Gather()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var types []weak.Pointer[dto.MetricType]
+				var values []weak.Pointer[float64]
+				if tc.field == "type" {
+					for _, mf := range families {
+						types = append(types, weak.Make(mf.Type))
+					}
+					return families[0].Type, types, nil
+				}
+				for _, mf := range families {
+					values = append(values, weak.Make(mf.Metric[0].Gauge.Value))
+				}
+				return families[0].Metric[0].Gauge.Value, nil, values
+			}
+			kept, types, values := gather()
+			runtime.GC()
+			live := 0
+			for _, p := range types {
+				if p.Value() != nil {
+					live++
+				}
+			}
+			for _, p := range values {
+				if p.Value() != nil {
+					live++
+				}
+			}
+			if live > tc.limit {
+				t.Errorf("retaining one %s kept %d scalar slots alive, want at most %d", tc.field, live, tc.limit)
+			}
+			runtime.KeepAlive(kept)
+		})
+	}
 	for _, field := range []string{"family", "name", "help", "unit", "type", "first metric slice"} {
 		t.Run(field, func(t *testing.T) {
 			gather := func() (any, weak.Pointer[dto.MetricFamily], weak.Pointer[*dto.Metric], weak.Pointer[byte]) {
