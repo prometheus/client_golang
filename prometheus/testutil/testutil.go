@@ -236,6 +236,71 @@ func TransactionalGatherAndCompare(g prometheus.TransactionalGatherer, expected 
 	return compareMetricFamilies(got, wanted, metricNames...)
 }
 
+// GatherAndCompareStrict is GatherAndCompare that never silently drops
+// metrics. It differs from GatherAndCompare in two ways:
+//
+//  1. If metricNames is non-empty, it selects which gathered metrics are
+//     compared, and every name in metricNames must be present in the gathered
+//     metrics, otherwise an error is returned. A typo in metricNames therefore
+//     fails loudly instead of filtering both sides to nothing and passing
+//     silently.
+//
+//  2. expected is compared exactly as provided; it is never filtered by
+//     metricNames. Gathered metrics not listed in metricNames are ignored,
+//     but everything listed in expected must be matched.
+//
+// An empty (or nil) metricNames compares all gathered metrics.
+//
+// metricNames is a slice rather than a variadic parameter so that future
+// functional options can be added without a breaking change.
+//
+// See https://github.com/prometheus/client_golang/issues/1351 and
+// https://github.com/prometheus/client_golang/issues/1639.
+func GatherAndCompareStrict(g prometheus.Gatherer, expected io.Reader, metricNames []string) error {
+	got, err := g.Gather()
+	if err != nil {
+		return fmt.Errorf("gathering metrics failed: %w", err)
+	}
+
+	wanted, err := convertReaderToMetricFamily(expected)
+	if err != nil {
+		return err
+	}
+
+	if err := requireMetricNamesPresent(got, metricNames); err != nil {
+		return err
+	}
+
+	if len(metricNames) > 0 {
+		got = filterMetrics(got, metricNames)
+	}
+	return compare(got, wanted)
+}
+
+// requireMetricNamesPresent returns an error listing every name that is not
+// present in the gathered metric families.
+func requireMetricNamesPresent(got []*dto.MetricFamily, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+
+	existing := make(map[string]struct{}, len(got))
+	for _, mf := range got {
+		existing[mf.GetName()] = struct{}{}
+	}
+
+	var missing []string
+	for _, name := range names {
+		if _, ok := existing[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("metric(s) %q not present in the gathered metrics", missing)
+	}
+	return nil
+}
+
 // CollectAndFormat collects the metrics identified by `metricNames` and returns them in the given format.
 // If no metricNames are provided, all collected metrics are returned.
 func CollectAndFormat(c prometheus.Collector, format expfmt.FormatType, metricNames ...string) ([]byte, error) {

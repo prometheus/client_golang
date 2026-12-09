@@ -327,6 +327,180 @@ func TestMetricNotFound(t *testing.T) {
 	}
 }
 
+func TestGatherAndCompareStrict(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+
+	c := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "some_total",
+		Help: "A value that represents a counter.",
+		ConstLabels: prometheus.Labels{
+			"label1": "value1",
+		},
+	})
+	c.Inc()
+	if err := reg.Register(c); err != nil {
+		t.Fatalf("registering collector failed: %v", err)
+	}
+
+	// A second, unfiltered metric so that filtering on the gathered side and
+	// the exact treatment of expected are actually exercised.
+	other := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "some_other_total",
+		Help: "Another value that represents a counter.",
+	})
+	other.Inc()
+	if err := reg.Register(other); err != nil {
+		t.Fatalf("registering collector failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		expected      string
+		metricNames   []string
+		expectedError string
+	}{
+		{
+			name: "requested metric present, extra gathered metric filtered out",
+			expected: `
+				# HELP some_total A value that represents a counter.
+				# TYPE some_total counter
+
+				some_total{label1="value1"} 1
+			`,
+			metricNames: []string{"some_total"},
+		},
+		{
+			name: "no metric names compares all gathered metrics",
+			expected: `
+				# HELP some_other_total Another value that represents a counter.
+				# TYPE some_other_total counter
+				some_other_total 1
+				# HELP some_total A value that represents a counter.
+				# TYPE some_total counter
+				some_total{label1="value1"} 1
+			`,
+		},
+		{
+			name: "empty metricNames list compares all gathered metrics",
+			expected: `
+				# HELP some_other_total Another value that represents a counter.
+				# TYPE some_other_total counter
+				some_other_total 1
+				# HELP some_total A value that represents a counter.
+				# TYPE some_total counter
+				some_total{label1="value1"} 1
+			`,
+			metricNames: []string{},
+		},
+		{
+			name: "empty non-nil metricNames compares everything, mismatch fails",
+			expected: `
+				# HELP some_other_total Another value that represents a counter.
+				# TYPE some_other_total counter
+				some_other_total 2
+				# HELP some_total A value that represents a counter.
+				# TYPE some_total counter
+				some_total{label1="value1"} 1
+			`,
+			metricNames: []string{},
+			expectedError: ` # HELP some_other_total Another value that represents a counter.
+ # TYPE some_other_total counter
+-some_other_total 1
++some_other_total 2
+ # HELP some_total A value that represents a counter.
+ # TYPE some_total counter
+ some_total{label1="value1"} 1
+ `,
+		},
+		{
+			name: "typo in metricNames fails loudly",
+			expected: `
+				# HELP some_total A value that represents a counter.
+				# TYPE some_total counter
+
+				some_total{label1="value1"} 1
+			`,
+			metricNames:   []string{"some_totall"},
+			expectedError: `metric(s) ["some_totall"] not present in the gathered metrics`,
+		},
+		{
+			name: "partially matching metricNames fails on the missing one",
+			expected: `
+				# HELP some_total A value that represents a counter.
+				# TYPE some_total counter
+
+				some_total{label1="value1"} 1
+			`,
+			metricNames:   []string{"some_total", "missing_total"},
+			expectedError: `metric(s) ["missing_total"] not present in the gathered metrics`,
+		},
+		{
+			name: "multiple missing metric names are all reported",
+			expected: `
+				# HELP some_total A value that represents a counter.
+				# TYPE some_total counter
+
+				some_total{label1="value1"} 1
+			`,
+			metricNames:   []string{"missing_a", "missing_b"},
+			expectedError: `metric(s) ["missing_a" "missing_b"] not present in the gathered metrics`,
+		},
+		{
+			name: "expected metric outside metricNames must fail",
+			expected: `
+				# HELP some_other_total Another value that represents a counter.
+				# TYPE some_other_total counter
+				some_other_total 1
+				# HELP some_total A value that represents a counter.
+				# TYPE some_total counter
+				some_total{label1="value1"} 1
+			`,
+			metricNames: []string{"some_total"},
+			expectedError: `+# HELP some_other_total Another value that represents a counter.
++# TYPE some_other_total counter
++some_other_total 1
+ # HELP some_total A value that represents a counter.
+ # TYPE some_total counter
+ some_total{label1="value1"} 1
+ `,
+		},
+		{
+			name: "gathered metric missing from expected must fail",
+			expected: `
+				# HELP some_other_total Another value that represents a counter.
+				# TYPE some_other_total counter
+				some_other_total 1
+			`,
+			metricNames: []string{"some_total"},
+			expectedError: `-# HELP some_total A value that represents a counter.
+-# TYPE some_total counter
+-some_total{label1="value1"} 1
++# HELP some_other_total Another value that represents a counter.
++# TYPE some_other_total counter
++some_other_total 1
+ `,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := GatherAndCompareStrict(reg, strings.NewReader(tc.expected), tc.metricNames)
+
+			if tc.expectedError == "" {
+				if err != nil {
+					t.Errorf("unexpected error:\n%s", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Errorf("expected error %q, got no error", tc.expectedError)
+				return
+			}
+			if err.Error() != tc.expectedError {
+				t.Errorf("expected error:\n%s\ngot:\n%s", tc.expectedError, err.Error())
+			}
+		})
+	}
+}
+
 func TestScrapeAndCompare(t *testing.T) {
 	const expected = `
 		# HELP some_total A value that represents a counter.
