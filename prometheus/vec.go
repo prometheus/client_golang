@@ -15,6 +15,7 @@ package prometheus
 
 import (
 	"fmt"
+	"hash/maphash"
 	"slices"
 	"sync"
 	"time"
@@ -40,7 +41,8 @@ type MetricVec struct {
 
 	curry []curriedLabelValue
 
-	// hashAdd and hashAddByte can be replaced for testing collision handling.
+	// If non-nil, hashAdd and hashAddByte override the default hashing for
+	// testing collision handling.
 	hashAdd     func(h uint64, s string) uint64
 	hashAddByte func(h uint64, b byte) uint64
 }
@@ -95,8 +97,6 @@ func (v2) NewMetricVec(opts MetricVecOpts) *MetricVec {
 			newMetric: opts.NewMetric,
 			ttl:       opts.TTL,
 		},
-		hashAdd:     hashAdd,
-		hashAddByte: hashAddByte,
 	}
 }
 
@@ -313,25 +313,44 @@ func (m *MetricVec) GetMetricWith(labels Labels) (Metric, error) {
 	return m.getOrCreateMetricWithLabels(h, labels, m.curry), nil
 }
 
+// Long label values use maphash with one process-local seed so all vectors and
+// curried views hash the same values identically. Short values keep the inline
+// FNV loop. Hashes are only used as in-memory bucket keys; collisions are checked
+// against the full label values.
+var labelHashSeed = maphash.MakeSeed()
+
 func (m *MetricVec) hashLabelValues(vals []string) (uint64, error) {
 	if err := validateLabelValues(vals, len(m.desc.variableLabels.names)-len(m.curry)); err != nil {
 		return 0, err
 	}
 
 	var (
+		val           string
 		h             = hashNew()
 		curry         = m.curry
 		iVals, iCurry int
 	)
 	for i := 0; i < len(m.desc.variableLabels.names); i++ {
 		if iCurry < len(curry) && curry[iCurry].index == i {
-			h = m.hashAdd(h, curry[iCurry].value)
+			val = curry[iCurry].value
 			iCurry++
 		} else {
-			h = m.hashAdd(h, vals[iVals])
+			val = vals[iVals]
 			iVals++
 		}
-		h = m.hashAddByte(h, model.SeparatorByte)
+
+		if m.hashAdd != nil {
+			h = m.hashAdd(h, val)
+		} else if len(val) > 16 {
+			h ^= maphash.String(labelHashSeed, val)
+		} else {
+			h = hashAdd(h, val)
+		}
+		if m.hashAddByte != nil {
+			h = m.hashAddByte(h, model.SeparatorByte)
+		} else {
+			h = hashAddByte(h, model.SeparatorByte)
+		}
 	}
 	return h, nil
 }
@@ -352,15 +371,26 @@ func (m *MetricVec) hashLabels(labels Labels) (uint64, error) {
 			if ok {
 				return 0, fmt.Errorf("label name %q is already curried", labelName)
 			}
-			h = m.hashAdd(h, curry[iCurry].value)
+			val = curry[iCurry].value
 			iCurry++
 		} else {
 			if !ok {
 				return 0, fmt.Errorf("label name %q missing in label map", labelName)
 			}
-			h = m.hashAdd(h, val)
 		}
-		h = m.hashAddByte(h, model.SeparatorByte)
+
+		if m.hashAdd != nil {
+			h = m.hashAdd(h, val)
+		} else if len(val) > 16 {
+			h ^= maphash.String(labelHashSeed, val)
+		} else {
+			h = hashAdd(h, val)
+		}
+		if m.hashAddByte != nil {
+			h = m.hashAddByte(h, model.SeparatorByte)
+		} else {
+			h = hashAddByte(h, model.SeparatorByte)
+		}
 	}
 	return h, nil
 }

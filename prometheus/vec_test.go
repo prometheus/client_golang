@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -402,6 +403,53 @@ func testMetricVec(t *testing.T, vec *GaugeVec) {
 
 	if len(vec.metrics) > 0 {
 		t.Fatalf("reset failed")
+	}
+}
+
+func TestMetricVecHashing(t *testing.T) {
+	for _, value := range []string{"", "short", strings.Repeat("a", 16), strings.Repeat("a", 17), strings.Repeat("a", 256), strings.Repeat("a", 257), strings.Repeat("日", 100)} {
+		t.Run(fmt.Sprintf("bytes=%d", len(value)), func(t *testing.T) {
+			for _, override := range []string{"none", "string", "byte", "both"} {
+				t.Run(override, func(t *testing.T) {
+					vec := NewGaugeVec(GaugeOpts{Name: "test", Help: "helpless"}, []string{"first", "middle", "last"})
+					if override == "string" || override == "both" {
+						vec.hashAdd = func(_ uint64, _ string) uint64 { return 1 }
+					}
+					if override == "byte" || override == "both" {
+						vec.hashAddByte = func(_ uint64, _ byte) uint64 { return 1 }
+					}
+					values := []string{value, "short", value + "suffix"}
+					labels := Labels{"first": values[0], "middle": values[1], "last": values[2]}
+					want := vec.WithLabelValues(values...)
+					if override != "none" {
+						vec.WithLabelValues(value+"other", values[1], values[2])
+						if len(vec.metrics) != 1 {
+							t.Fatal("hash override did not force a collision")
+						}
+						vec.DeleteLabelValues(value+"other", values[1], values[2])
+					}
+					if got := vec.With(labels); got != want {
+						t.Fatal("map and slice lookups returned different metrics")
+					}
+					curried := vec.MustCurryWith(Labels{"last": values[2]}).MustCurryWith(Labels{"middle": values[1]})
+					if got := curried.WithLabelValues(values[0]); got != want {
+						t.Fatal("curried slice lookup returned a different metric")
+					}
+					if got := curried.With(Labels{"first": values[0]}); got != want {
+						t.Fatal("curried map lookup returned a different metric")
+					}
+					if !curried.Delete(Labels{"first": values[0]}) {
+						t.Fatal("curried map deletion failed")
+					}
+					if got := vec.With(labels); got == want {
+						t.Fatal("lookup returned the deleted metric")
+					}
+					if !curried.DeleteLabelValues(values[0]) || collectCount(vec) != 0 {
+						t.Fatal("curried slice deletion failed")
+					}
+				})
+			}
+		})
 	}
 }
 
