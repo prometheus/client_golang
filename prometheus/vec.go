@@ -15,11 +15,11 @@ package prometheus
 
 import (
 	"fmt"
-	"hash/maphash"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/prometheus/common/model"
 )
 
@@ -313,12 +313,6 @@ func (m *MetricVec) GetMetricWith(labels Labels) (Metric, error) {
 	return m.getOrCreateMetricWithLabels(h, labels, m.curry), nil
 }
 
-// Long label values use maphash with one process-local seed so all vectors and
-// curried views hash the same values identically. Short values keep the inline
-// FNV loop. Hashes are only used as in-memory bucket keys; collisions are checked
-// against the full label values.
-var labelHashSeed = maphash.MakeSeed()
-
 func (m *MetricVec) hashLabelValues(vals []string) (uint64, error) {
 	if err := validateLabelValues(vals, len(m.desc.variableLabels.names)-len(m.curry)); err != nil {
 		return 0, err
@@ -339,10 +333,11 @@ func (m *MetricVec) hashLabelValues(vals []string) (uint64, error) {
 			iVals++
 		}
 
+		// FNV is cheaper for the shortest label values.
 		if m.hashAdd != nil {
 			h = m.hashAdd(h, val)
-		} else if len(val) > 16 {
-			h ^= maphash.String(labelHashSeed, val)
+		} else if len(val) > 8 {
+			h ^= xxhash.Sum64String(val)
 		} else {
 			h = hashAdd(h, val)
 		}
@@ -381,8 +376,8 @@ func (m *MetricVec) hashLabels(labels Labels) (uint64, error) {
 
 		if m.hashAdd != nil {
 			h = m.hashAdd(h, val)
-		} else if len(val) > 16 {
-			h ^= maphash.String(labelHashSeed, val)
+		} else if len(val) > 8 {
+			h ^= xxhash.Sum64String(val)
 		} else {
 			h = hashAdd(h, val)
 		}

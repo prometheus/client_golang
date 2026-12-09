@@ -407,7 +407,7 @@ func testMetricVec(t *testing.T, vec *GaugeVec) {
 }
 
 func TestMetricVecHashing(t *testing.T) {
-	for _, value := range []string{"", "short", strings.Repeat("a", 16), strings.Repeat("a", 17), strings.Repeat("a", 256), strings.Repeat("a", 257), strings.Repeat("日", 100)} {
+	for _, value := range []string{"", "short", strings.Repeat("a", 8), strings.Repeat("a", 9), strings.Repeat("a", 16), strings.Repeat("a", 17), strings.Repeat("a", 256), strings.Repeat("a", 257), strings.Repeat("日", 100)} {
 		t.Run(fmt.Sprintf("bytes=%d", len(value)), func(t *testing.T) {
 			for _, override := range []string{"none", "string", "byte", "both"} {
 				t.Run(override, func(t *testing.T) {
