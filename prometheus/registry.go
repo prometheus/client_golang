@@ -77,12 +77,13 @@ const (
 	maxMetricChunk = 128
 )
 
-// metricAllocator hands out the dto.Metric of one Gather call.
+// The metricAllocator hands out metric storage for one Gather call.
 type metricAllocator struct {
 	chunk []dto.Metric
 	// expected is the number of metrics the Gather call is expected to
 	// return; it counts down as metrics are handed out.
 	expected int
+	gauges   []float64
 }
 
 func (a *metricAllocator) next() *dto.Metric {
@@ -93,6 +94,48 @@ func (a *metricAllocator) next() *dto.Metric {
 	m := &a.chunk[0]
 	a.chunk = a.chunk[1:]
 	return m
+}
+
+// Type chunks contain only scalars, so retaining one Type cannot retain
+// mutable protobuf records or their backing storage.
+const maxMetricTypeChunk = 16
+
+// These values are borrowed only while Gather owns its families. Every Type
+// pointer is replaced with caller-owned storage before Gather returns.
+var metricFamilyTypes = [...]dto.MetricType{
+	dto.MetricType_COUNTER:   dto.MetricType_COUNTER,
+	dto.MetricType_GAUGE:     dto.MetricType_GAUGE,
+	dto.MetricType_SUMMARY:   dto.MetricType_SUMMARY,
+	dto.MetricType_UNTYPED:   dto.MetricType_UNTYPED,
+	dto.MetricType_HISTOGRAM: dto.MetricType_HISTOGRAM,
+}
+
+// finishMetricFamilies replaces the borrowed types before returning families.
+// Each field has its own slot in a bounded, pointer-free allocation.
+func finishMetricFamilies(families []*dto.MetricFamily) {
+	var types []dto.MetricType
+	for i, mf := range families {
+		if len(types) == 0 {
+			types = make([]dto.MetricType, min(len(families)-i, maxMetricTypeChunk))
+		}
+		types[0] = mf.GetType()
+		mf.Type = &types[0]
+		types = types[1:]
+	}
+}
+
+// nextGauge keeps the mutable Gauge record separate from its scalar value.
+// Retaining a Value must not keep unknown fields later set on a Gauge alive.
+func (a *metricAllocator) nextGauge() *dto.Gauge {
+	if len(a.gauges) == 0 {
+		if a.expected < 1 {
+			return &dto.Gauge{Value: new(float64)}
+		}
+		a.gauges = make([]float64, min(a.expected+1, maxMetricChunk))
+	}
+	value := &a.gauges[0]
+	a.gauges = a.gauges[1:]
+	return &dto.Gauge{Value: value}
 }
 
 // DefaultRegisterer and DefaultGatherer are the implementations of the
@@ -702,7 +745,9 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 	}
 
 	r.lastMetricCount.Store(int64(len(metricHashes)))
-	return internal.NormalizeMetricFamilies(metricFamiliesByName), safeErrs.errs.MaybeUnwrap()
+	families := internal.NormalizeMetricFamilies(metricFamiliesByName)
+	finishMetricFamilies(families)
+	return families, safeErrs.errs.MaybeUnwrap()
 }
 
 // Describe implements Collector.
@@ -845,7 +890,10 @@ func processMetric(
 		return desc.err
 	}
 	dtoMetric := metrics.next()
-	if err := metric.Write(dtoMetric); err != nil {
+	g, batchGauge := metric.(*gauge)
+	if batchGauge {
+		g.write(dtoMetric, metrics.nextGauge())
+	} else if err := metric.Write(dtoMetric); err != nil {
 		return fmt.Errorf("error collecting metric %v: %w", desc, err)
 	}
 	metricFamily, ok := metricFamiliesByName[desc.fqName]
@@ -897,24 +945,24 @@ func processMetric(
 			panic("encountered MetricFamily with invalid type")
 		}
 	} else { // New name.
-		metricFamily = &dto.MetricFamily{}
-		metricFamily.Name = new(desc.fqName)
-		metricFamily.Help = new(desc.help)
+		// Type is borrowed only while Gather privately owns the family.
+		// finishMetricFamilies replaces it before Gather returns.
+		metricFamily = &dto.MetricFamily{Name: new(desc.fqName), Help: new(desc.help)}
 		if desc.unit != "" {
 			metricFamily.Unit = new(desc.unit)
 		}
 		// TODO(beorn7): Simplify switch once Desc has type.
 		switch {
 		case dtoMetric.Gauge != nil:
-			metricFamily.Type = dto.MetricType_GAUGE.Enum()
+			metricFamily.Type = &metricFamilyTypes[dto.MetricType_GAUGE]
 		case dtoMetric.Counter != nil:
-			metricFamily.Type = dto.MetricType_COUNTER.Enum()
+			metricFamily.Type = &metricFamilyTypes[dto.MetricType_COUNTER]
 		case dtoMetric.Summary != nil:
-			metricFamily.Type = dto.MetricType_SUMMARY.Enum()
+			metricFamily.Type = &metricFamilyTypes[dto.MetricType_SUMMARY]
 		case dtoMetric.Untyped != nil:
-			metricFamily.Type = dto.MetricType_UNTYPED.Enum()
+			metricFamily.Type = &metricFamilyTypes[dto.MetricType_UNTYPED]
 		case dtoMetric.Histogram != nil:
-			metricFamily.Type = dto.MetricType_HISTOGRAM.Enum()
+			metricFamily.Type = &metricFamilyTypes[dto.MetricType_HISTOGRAM]
 		default:
 			return fmt.Errorf("empty metric collected: %s", dtoMetric)
 		}

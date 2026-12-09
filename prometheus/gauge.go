@@ -139,8 +139,14 @@ func (g *gauge) Sub(val float64) {
 }
 
 func (g *gauge) Write(out *dto.Metric) error {
-	val := math.Float64frombits(atomic.LoadUint64(&g.valBits))
-	return populateMetric(GaugeValue, val, g.labelPairs, nil, out, nil)
+	g.write(out, &dto.Gauge{Value: new(float64)})
+	return nil
+}
+
+func (g *gauge) write(out *dto.Metric, gauge *dto.Gauge) {
+	*gauge.Value = math.Float64frombits(atomic.LoadUint64(&g.valBits))
+	out.Label = g.labelPairs
+	out.Gauge = gauge
 }
 
 // GaugeVec is a Collector that bundles a set of Gauges that all share the same

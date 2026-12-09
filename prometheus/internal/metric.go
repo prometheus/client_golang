@@ -16,6 +16,7 @@ package internal
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	dto "github.com/prometheus/client_model/go"
 )
@@ -77,19 +78,21 @@ func compareMetrics(a, b *dto.Metric) int {
 // MetricFamilies pruned and the remaining MetricFamilies sorted by name within
 // the slice, with the contained Metrics sorted within each MetricFamily.
 func NormalizeMetricFamilies(metricFamiliesByName map[string]*dto.MetricFamily) []*dto.MetricFamily {
+	n := 0
 	for _, mf := range metricFamiliesByName {
-		slices.SortFunc(mf.Metric, compareMetrics)
-	}
-	names := make([]string, 0, len(metricFamiliesByName))
-	for name, mf := range metricFamiliesByName {
 		if len(mf.Metric) > 0 {
-			names = append(names, name)
+			n++
 		}
 	}
-	slices.Sort(names)
-	result := make([]*dto.MetricFamily, 0, len(names))
-	for _, name := range names {
-		result = append(result, metricFamiliesByName[name])
+	result := make([]*dto.MetricFamily, 0, n)
+	for _, mf := range metricFamiliesByName {
+		if len(mf.Metric) > 0 {
+			slices.SortFunc(mf.Metric, compareMetrics)
+			result = append(result, mf)
+		}
 	}
+	slices.SortFunc(result, func(a, b *dto.MetricFamily) int {
+		return strings.Compare(a.GetName(), b.GetName())
+	})
 	return result
 }
