@@ -213,6 +213,11 @@ func (m *wrappingMetric) Write(out *dto.Metric) error {
 		// No wrapping labels.
 		return nil
 	}
+	// The wrapped metric may share its label slice with other scrapes.
+	// Copy it before appending and sorting so we only mutate our own slice.
+	labels := make([]*dto.LabelPair, len(out.Label), len(out.Label)+len(m.labels))
+	copy(labels, out.Label)
+	out.Label = labels
 	for ln, lv := range m.labels {
 		out.Label = append(out.Label, &dto.LabelPair{
 			Name:  new(ln),
