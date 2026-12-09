@@ -1601,6 +1601,81 @@ func TestGatherRejectsDuplicateLabelNames(t *testing.T) {
 	}
 }
 
+// The text formats add an "le" label to the bucket samples of a histogram and a
+// "quantile" label to the quantile samples of a summary. Const metrics and
+// wrapping Registerers do not check for these labels, so Gather must reject a
+// metric that already has one. Otherwise the samples carry the label twice.
+func TestGatherRejectsReservedLabelNames(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		register func(reg prometheus.Registerer)
+		wantErr  string // Empty if Gather must succeed.
+	}{
+		{
+			name: "const histogram with an le label",
+			register: func(reg prometheus.Registerer) {
+				desc := prometheus.NewDesc("test_histogram", "Test help.", []string{"le"}, nil)
+				reg.MustRegister(prometheus.CollectorFunc(func(ch chan<- prometheus.Metric) {
+					ch <- prometheus.MustNewConstHistogram(desc, 1, 0.5, map[float64]uint64{1: 1}, "x")
+				}))
+			},
+			wantErr: `must not have an explicit "le" label`,
+		},
+		{
+			name: "histogram wrapped with an le label",
+			register: func(reg prometheus.Registerer) {
+				h := prometheus.NewHistogram(prometheus.HistogramOpts{Name: "test_histogram", Help: "Test help."})
+				prometheus.WrapRegistererWith(prometheus.Labels{"le": "x"}, reg).MustRegister(h)
+			},
+			wantErr: `must not have an explicit "le" label`,
+		},
+		{
+			name: "summary wrapped with a quantile label",
+			register: func(reg prometheus.Registerer) {
+				s := prometheus.NewSummary(prometheus.SummaryOpts{Name: "test_summary", Help: "Test help."})
+				prometheus.WrapRegistererWith(prometheus.Labels{"quantile": "x"}, reg).MustRegister(s)
+			},
+			wantErr: `must not have an explicit "quantile" label`,
+		},
+		{
+			name: "histogram with a quantile label",
+			register: func(reg prometheus.Registerer) {
+				h := prometheus.NewHistogram(prometheus.HistogramOpts{Name: "test_histogram", Help: "Test help."})
+				prometheus.WrapRegistererWith(prometheus.Labels{"quantile": "x"}, reg).MustRegister(h)
+			},
+		},
+		{
+			name: "summary with an le label",
+			register: func(reg prometheus.Registerer) {
+				s := prometheus.NewSummary(prometheus.SummaryOpts{Name: "test_summary", Help: "Test help."})
+				prometheus.WrapRegistererWith(prometheus.Labels{"le": "x"}, reg).MustRegister(s)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			reg := prometheus.NewRegistry()
+			tc.register(reg)
+			_, err := reg.Gather()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected an error containing %q, got none", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("unexpected error, want it to contain %q: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestGatherDoesNotLeakGoroutines(t *testing.T) {
 	// Use goleak to verify that no unexpected goroutines are leaked during the test.
 	defer goleak.VerifyNone(t)
