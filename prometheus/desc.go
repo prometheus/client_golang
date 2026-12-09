@@ -15,6 +15,7 @@ package prometheus
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -205,6 +206,17 @@ func NewInvalidDesc(err error) *Desc {
 // present, later operations may not behave as expected.
 func (d *Desc) Err() error {
 	return d.err
+}
+
+// hasLabelName reports whether the Desc has a variable or a constant label with
+// the given name.
+func (d *Desc) hasLabelName(name string) bool {
+	if d.variableLabels != nil && slices.Contains(d.variableLabels.names, name) {
+		return true
+	}
+	return slices.ContainsFunc(d.constLabelPairs, func(lp *dto.LabelPair) bool {
+		return lp.GetName() == name
+	})
 }
 
 func (d *Desc) String() string {
