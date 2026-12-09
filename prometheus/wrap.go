@@ -162,12 +162,6 @@ func (c *wrappingCollector) Collect(ch chan<- Metric) {
 		c.wrappedCollector.Collect(wrappedCh)
 		close(wrappedCh)
 	}()
-	// If an inner metric's Desc panics below, drain the channel so the
-	// goroutine above can finish instead of blocking forever on a send.
-	defer func() {
-		for range wrappedCh {
-		}
-	}()
 	// Metrics sharing a Desc, like the children of a MetricVec, usually arrive
 	// one after another, so a Desc that repeats the previous one is wrapped
 	// once here and reused. The first metric of a run keeps wrapping lazily in
@@ -193,7 +187,7 @@ func (c *wrappingCollector) Collect(ch chan<- Metric) {
 			// on a lazy one would build it here and again when consumed.
 			desc = inner.desc
 		} else {
-			desc = m.Desc()
+			desc = descOrNil(m)
 		}
 		if desc == nil || desc != lastDesc {
 			lastDesc, lastWrappedDesc = desc, nil
@@ -205,6 +199,21 @@ func (c *wrappingCollector) Collect(ch chan<- Metric) {
 		}
 		ch <- wm
 	}
+}
+
+// descOrNil returns m.Desc(), or nil if it panics. Collect must not panic
+// there: under nested wrappers it runs in a goroutine started by the outer
+// wrapper's Collect, where a panic would crash the process. The panic is not
+// lost, as the metric then gets no precomputed Desc, and wrappingMetric.Desc
+// calls m.Desc again in the goroutine that consumes the metrics, so the panic
+// reaches the caller of Gather as it does for an unwrapped metric.
+func descOrNil(m Metric) (desc *Desc) {
+	defer func() {
+		if recover() != nil {
+			desc = nil
+		}
+	}()
+	return m.Desc()
 }
 
 func (c *wrappingCollector) Describe(ch chan<- *Desc) {
