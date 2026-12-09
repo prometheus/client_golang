@@ -600,9 +600,11 @@ func NewSummaryVec(opts SummaryOpts, labelNames []string) *SummaryVec {
 
 // NewSummaryVec creates a new SummaryVec based on the provided SummaryVecOpts.
 func (v2) NewSummaryVec(opts SummaryVecOpts) *SummaryVec {
-	for _, ln := range opts.VariableLabels.labelNames() {
-		if ln == quantileLabel {
-			panic(errQuantileLabelNotAllowed)
+	if opts.VariableLabels != nil {
+		for _, ln := range opts.VariableLabels.labelNames() {
+			if ln == quantileLabel {
+				panic(errQuantileLabelNotAllowed)
+			}
 		}
 	}
 	validateObjectives(opts.Objectives)
