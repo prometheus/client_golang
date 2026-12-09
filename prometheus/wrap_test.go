@@ -617,13 +617,38 @@ func gatherRecoveringPanic(g Gatherer) (err error) {
 	return err
 }
 
-func TestWrapPanickingDescLeavesNoGoroutine(t *testing.T) {
-	// synctest.Test fails if a goroutine started in the bubble stays blocked.
-	synctest.Test(t, func(t *testing.T) {
-		reg := NewRegistry()
-		WrapRegistererWith(Labels{"foo": "bar"}, reg).MustRegister(panickingDescCollector{})
-		if err := gatherRecoveringPanic(reg); err == nil {
-			t.Fatal("expected an error from a metric whose Desc panics")
-		}
-	})
+func TestWrapPanickingDesc(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wrap func(Registerer) Registerer
+	}{
+		{
+			name: "unwrapped",
+			wrap: func(r Registerer) Registerer { return r },
+		},
+		{
+			name: "with label pair",
+			wrap: func(r Registerer) Registerer { return WrapRegistererWith(Labels{"foo": "bar"}, r) },
+		},
+		{
+			name: "nested with prefix and label pair",
+			wrap: func(r Registerer) Registerer {
+				return WrapRegistererWithPrefix("pre_", WrapRegistererWith(Labels{"foo": "bar"}, r))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// synctest.Test fails if a goroutine started in the bubble stays blocked.
+			synctest.Test(t, func(t *testing.T) {
+				reg := NewRegistry()
+				tc.wrap(reg).MustRegister(panickingDescCollector{})
+				// Wrapping must not change how a panicking Desc surfaces:
+				// the panic reaches the caller of Gather, as without a wrapper.
+				err := gatherRecoveringPanic(reg)
+				if want := "gather panicked: Desc panicked"; err == nil || err.Error() != want {
+					t.Fatalf("got error %v, want %q", err, want)
+				}
+			})
+		})
+	}
 }
