@@ -10,6 +10,7 @@
 * [BUGFIX] prometheus: `NewSummary` and `SummaryVec` now panic when a summary with `Objectives` has a `MaxAge` shorter than `AgeBuckets` nanoseconds, instead of hanging forever in the first `Observe` or `Write`. #2274
 * [BUGFIX] promlint: The duplicate metric check now also reports metrics whose labels are equal but listed in a different order, or differ only by labels with an empty value. #2233
 * [BUGFIX] prometheus: Vectors now release the map memory of deleted metrics. Before, a vector kept memory for every series it had ever held after `DeletePartialMatch`, `Delete`, `DeleteLabelValues` or TTL cleanup removed them. #2295
+* [BUGFIX] testutil: The `Gather…`, `Collect…` and `ScrapeAndCompare` helpers now treat an empty, non-nil list of metric names like no names and use all metrics. Before, they used no metrics at all, so `GatherAndCompare`, `CollectAndCompare` and `ScrapeAndCompare` passed for any input and `GatherAndCount` returned 0. #2292
 
 ## 1.24.1 / 2026-07-23
 

@@ -148,9 +148,7 @@ func GatherAndCount(g prometheus.Gatherer, metricNames ...string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("gathering metrics failed: %w", err)
 	}
-	if metricNames != nil {
-		got = filterMetrics(got, metricNames)
-	}
+	got = filterMetrics(got, metricNames)
 
 	result := 0
 	for _, mf := range got {
@@ -258,9 +256,7 @@ func GatherAndFormat(g prometheus.Gatherer, format expfmt.FormatType, metricName
 		return nil, fmt.Errorf("gathering metrics failed: %w", err)
 	}
 
-	if metricNames != nil {
-		gotFiltered = filterMetrics(gotFiltered, metricNames)
-	}
+	gotFiltered = filterMetrics(gotFiltered, metricNames)
 
 	var gotFormatted bytes.Buffer
 	enc := expfmt.NewEncoder(&gotFormatted, expfmt.NewFormat(format))
@@ -307,10 +303,8 @@ func convertReaderToMetricFamily(reader io.Reader) ([]*dto.MetricFamily, error) 
 // compareMetricFamilies would compare 2 slices of metric families, and optionally filters both of
 // them to the `metricNames` provided.
 func compareMetricFamilies(got, expected []*dto.MetricFamily, metricNames ...string) error {
-	if metricNames != nil {
-		got = filterMetrics(got, metricNames)
-		expected = filterMetrics(expected, metricNames)
-	}
+	got = filterMetrics(got, metricNames)
+	expected = filterMetrics(expected, metricNames)
 
 	return compare(got, expected)
 }
@@ -339,7 +333,12 @@ func compare(got, want []*dto.MetricFamily) error {
 	return nil
 }
 
+// filterMetrics returns the metric families with one of the given names. With
+// no names (nil or empty), it returns all metric families unfiltered.
 func filterMetrics(metrics []*dto.MetricFamily, names []string) []*dto.MetricFamily {
+	if len(names) == 0 {
+		return metrics
+	}
 	var filtered []*dto.MetricFamily
 	for _, m := range metrics {
 		if slices.Contains(names, m.GetName()) {
