@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -32,6 +33,21 @@ type uncheckedCollector struct {
 func (u uncheckedCollector) Describe(_ chan<- *Desc) {}
 func (u uncheckedCollector) Collect(c chan<- Metric) {
 	u.c.Collect(c)
+}
+
+// orderedCollector collects its collectors one after another, in order.
+type orderedCollector []Collector
+
+func (o orderedCollector) Describe(ch chan<- *Desc) {
+	for _, c := range o {
+		c.Describe(ch)
+	}
+}
+
+func (o orderedCollector) Collect(ch chan<- Metric) {
+	for _, c := range o {
+		c.Collect(ch)
+	}
 }
 
 func toMetricFamilies(cs ...Collector) []*dto.MetricFamily {
@@ -98,6 +114,39 @@ func TestWrapRegisterer(t *testing.T) {
 		now:         nowFn,
 	})
 	twiceLabeledPreCnt.Inc()
+
+	// Vectors with three children, so that an outer wrapper, which receives
+	// the inner wrapper's lazily wrapped first child, still reuses a Desc.
+	newGgeVec := func(prefix string, constLabels Labels) *GaugeVec {
+		gv := NewGaugeVec(GaugeOpts{
+			Name:        prefix + "simpleGgeVec",
+			Help:        "helpSimpleGgeVec",
+			ConstLabels: constLabels,
+		}, []string{"code"})
+		gv.WithLabelValues("200").Set(1)
+		gv.WithLabelValues("404").Set(2)
+		gv.WithLabelValues("500").Set(3)
+		return gv
+	}
+	ggeVec := newGgeVec("", nil)
+	barLabeledGgeVec := newGgeVec("", Labels{"foo": "bar"})
+	barLabeledPreGgeVec := newGgeVec("pre_", Labels{"foo": "bar"})
+
+	newCntVec := func(prefix string, constLabels Labels) *CounterVec {
+		cv := NewCounterVec(CounterOpts{
+			Name:        prefix + "simpleCntVec",
+			Help:        "helpSimpleCntVec",
+			ConstLabels: constLabels,
+			now:         nowFn,
+		}, []string{"code"})
+		cv.WithLabelValues("200").Inc()
+		cv.WithLabelValues("404").Inc()
+		cv.WithLabelValues("500").Inc()
+		return cv
+	}
+	cntVec := newCntVec("", nil)
+	barLabeledCntVec := newCntVec("", Labels{"foo": "bar"})
+	barLabeledPreCntVec := newCntVec("pre_", Labels{"foo": "bar"})
 
 	barLabeledUncheckedCollector := uncheckedCollector{barLabeledCnt}
 
@@ -271,6 +320,23 @@ func TestWrapRegisterer(t *testing.T) {
 			}{{barLabeledUncheckedCollector, false}},
 			gatherFails: true,
 			output:      []Collector{twiceLabeledPreCnt},
+		},
+		"wrap two vectors one after another with label pair": {
+			labels: Labels{"foo": "bar"},
+			toRegister: []struct {
+				collector         Collector
+				registrationFails bool
+			}{{orderedCollector{ggeVec, cntVec}, false}},
+			output: []Collector{barLabeledGgeVec, barLabeledCntVec},
+		},
+		"wrap two vectors one after another with prefix and label pair": {
+			prefix: "pre_",
+			labels: Labels{"foo": "bar"},
+			toRegister: []struct {
+				collector         Collector
+				registrationFails bool
+			}{{orderedCollector{ggeVec, cntVec}, false}},
+			output: []Collector{barLabeledPreGgeVec, barLabeledPreCntVec},
 		},
 	}
 
@@ -514,6 +580,73 @@ func TestWrapInvalidDesc(t *testing.T) {
 				_, err := reg.Gather()
 				if !errors.Is(err, errInvalid) {
 					t.Fatalf("expected error %q, got %v", errInvalid, err)
+				}
+			})
+		})
+	}
+}
+
+// panickingDescMetric is a Metric whose Desc panics.
+type panickingDescMetric struct {
+	Metric
+}
+
+func (panickingDescMetric) Desc() *Desc {
+	panic("Desc panicked")
+}
+
+// panickingDescCollector collects three metrics whose Desc panics.
+type panickingDescCollector struct{}
+
+func (panickingDescCollector) Describe(chan<- *Desc) {}
+
+func (panickingDescCollector) Collect(ch chan<- Metric) {
+	for range 3 {
+		ch <- panickingDescMetric{}
+	}
+}
+
+// gatherRecoveringPanic gathers g and reports a panic of Gather as an error.
+func gatherRecoveringPanic(g Gatherer) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("gather panicked: %v", r)
+		}
+	}()
+	_, err = g.Gather()
+	return err
+}
+
+func TestWrapPanickingDesc(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wrap func(Registerer) Registerer
+	}{
+		{
+			name: "unwrapped",
+			wrap: func(r Registerer) Registerer { return r },
+		},
+		{
+			name: "with label pair",
+			wrap: func(r Registerer) Registerer { return WrapRegistererWith(Labels{"foo": "bar"}, r) },
+		},
+		{
+			name: "nested with prefix and label pair",
+			wrap: func(r Registerer) Registerer {
+				return WrapRegistererWithPrefix("pre_", WrapRegistererWith(Labels{"foo": "bar"}, r))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// synctest.Test fails if a goroutine started in the bubble stays blocked.
+			synctest.Test(t, func(t *testing.T) {
+				reg := NewRegistry()
+				tc.wrap(reg).MustRegister(panickingDescCollector{})
+				// Wrapping must not change how a panicking Desc surfaces:
+				// the panic reaches the caller of Gather, as without a wrapper.
+				err := gatherRecoveringPanic(reg)
+				if want := "gather panicked: Desc panicked"; err == nil || err.Error() != want {
+					t.Fatalf("got error %v, want %q", err, want)
 				}
 			})
 		})
