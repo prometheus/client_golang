@@ -7,6 +7,7 @@
 * [BUGFIX] prometheus: `DeletePartialMatch` on a curried vector now deletes only metrics that carry the curried label values. Before, it could also delete matching metrics with other values for the curried labels. #2202
 * [BUGFIX] prometheus: `MetricVec` no longer holds its lock while `Collect` sends metrics to `Gather`, so a slow or blocked `Metric.Write` during a scrape no longer blocks `WithLabelValues` and other calls on the vector. #2157
 * [BUGFIX] promlint: `New` now accepts quoted UTF-8 metric and label names in the text input instead of failing with an invalid name error. #2260
+* [BUGFIX] prometheus: `NewSummary` and `SummaryVec` now panic when an objective error is outside [0, 1] or NaN, instead of silently reporting wrong quantiles. #2294
 * [BUGFIX] prometheus: `NewSummary` and `SummaryVec` now panic when a summary with `Objectives` has a `MaxAge` shorter than `AgeBuckets` nanoseconds, instead of hanging forever in the first `Observe` or `Write`. #2274
 * [BUGFIX] promlint: The duplicate metric check now also reports metrics whose labels are equal but listed in a different order, or differ only by labels with an empty value. #2233
 
