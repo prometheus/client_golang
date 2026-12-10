@@ -108,18 +108,24 @@ func TestSummaryObjectivesRange(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		quantile  float64
+		err       float64
 		wantPanic bool
 	}{
-		{name: "zero", quantile: 0},
-		{name: "one", quantile: 1},
-		{name: "above one", quantile: 1.5, wantPanic: true},
-		{name: "negative", quantile: -0.1, wantPanic: true},
-		{name: "NaN", quantile: math.NaN(), wantPanic: true},
+		{name: "zero", quantile: 0, err: 0.01},
+		{name: "one", quantile: 1, err: 0.01},
+		{name: "above one", quantile: 1.5, err: 0.01, wantPanic: true},
+		{name: "negative", quantile: -0.1, err: 0.01, wantPanic: true},
+		{name: "NaN", quantile: math.NaN(), err: 0.01, wantPanic: true},
+		{name: "zero error", quantile: 0.5, err: 0},
+		{name: "error one", quantile: 0.5, err: 1},
+		{name: "error above one", quantile: 0.5, err: 2, wantPanic: true},
+		{name: "negative error", quantile: 0.5, err: -0.1, wantPanic: true},
+		{name: "NaN error", quantile: 0.5, err: math.NaN(), wantPanic: true},
 	} {
 		opts := SummaryOpts{
 			Name:       "test_summary",
 			Help:       "less",
-			Objectives: map[float64]float64{tc.quantile: 0.01},
+			Objectives: map[float64]float64{tc.quantile: tc.err},
 		}
 		for _, constructor := range []struct {
 			name string
@@ -132,7 +138,7 @@ func TestSummaryObjectivesRange(t *testing.T) {
 				defer func() {
 					r := recover()
 					if tc.wantPanic && r == nil {
-						t.Error("Expected a panic for an objective quantile out of range.")
+						t.Error("Expected a panic for an objective quantile or error out of range.")
 					}
 					if !tc.wantPanic && r != nil {
 						t.Errorf("unexpected panic: %v", r)
