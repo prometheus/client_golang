@@ -796,6 +796,12 @@ func testCurryVec(t *testing.T, vec *CounterVec) {
 			t.Error("currying returned unexpected error:", err)
 		}
 	})
+	t.Run("invalid UTF-8 label value", func(t *testing.T) {
+		if _, err := vec.CurryWith(Labels{"three": "\xff"}); err == nil {
+			t.Error("currying with an invalid UTF-8 label value unexpectedly succeeded")
+		}
+		assertNoMetric(t)
+	})
 }
 
 func testConstrainedCurryVec(t *testing.T, vec *CounterVec, constraint func(string) string) {

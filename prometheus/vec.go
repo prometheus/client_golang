@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/common/model"
 )
@@ -228,10 +229,13 @@ func (m *MetricVec) CurryWith(labels Labels) (*MetricVec, error) {
 			if !ok {
 				continue // Label stays uncurried.
 			}
-			newCurry = append(newCurry, curriedLabelValue{
-				i,
-				m.desc.variableLabels.constrain(labelName, val),
-			})
+			val = m.desc.variableLabels.constrain(labelName, val)
+			// Validate here like GetMetricWith does, as an invalid value
+			// would otherwise only surface as an error during Gather.
+			if !utf8.ValidString(val) {
+				return nil, fmt.Errorf("label %s: value %q is not valid UTF-8", labelName, val)
+			}
+			newCurry = append(newCurry, curriedLabelValue{i, val})
 		}
 	}
 	if l := len(oldCurry) + len(labels) - len(newCurry); l > 0 {
