@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -196,7 +198,8 @@ func TestDeletePartialMatchWithCollisions(t *testing.T) {
 
 	remainingValues := func() [][]string {
 		var values [][]string
-		for _, metrics := range vec.metrics {
+		for _, node := range vec.allMetrics() {
+			metrics := node.entries()
 			for _, metric := range metrics {
 				values = append(values, metric.values)
 			}
@@ -226,7 +229,7 @@ func TestDeletePartialMatchWithCollisions(t *testing.T) {
 
 func testDeletePartialMatch(t *testing.T, baseVec *GaugeVec) {
 	assertNoMetric := func(t *testing.T) {
-		if n := len(baseVec.metrics); n != 0 {
+		if n := collectCount(baseVec); n != 0 {
 			t.Error("expected no metrics, got", n)
 		}
 	}
@@ -365,7 +368,8 @@ func testMetricVec(t *testing.T, vec *GaugeVec) {
 	}
 
 	var total int
-	for _, metrics := range vec.metrics {
+	for _, node := range vec.allMetrics() {
+		metrics := node.entries()
 		for _, metric := range metrics {
 			total++
 			copy(pair[:], metric.values)
@@ -400,7 +404,7 @@ func testMetricVec(t *testing.T, vec *GaugeVec) {
 
 	vec.Reset()
 
-	if len(vec.metrics) > 0 {
+	if collectCount(vec) > 0 {
 		t.Fatalf("reset failed")
 	}
 }
@@ -437,7 +441,8 @@ func testConstrainedMetricVec(t *testing.T, vec *GaugeVec, constrain func(string
 	}
 
 	var total int
-	for _, metrics := range vec.metrics {
+	for _, node := range vec.allMetrics() {
+		metrics := node.entries()
 		for _, metric := range metrics {
 			total++
 			copy(pair[:], metric.values)
@@ -472,7 +477,7 @@ func testConstrainedMetricVec(t *testing.T, vec *GaugeVec, constrain func(string
 
 	vec.Reset()
 
-	if len(vec.metrics) > 0 {
+	if collectCount(vec) > 0 {
 		t.Fatalf("reset failed")
 	}
 }
@@ -507,6 +512,60 @@ func TestCounterVecEndToEndWithCollision(t *testing.T) {
 	}
 	if got, want := m.GetCounter().GetValue(), 2.; got != want {
 		t.Errorf("got value %f, want %f", got, want)
+	}
+}
+
+func TestMetricVecConcurrentCollisions(t *testing.T) {
+	for _, labels := range []bool{false, true} {
+		t.Run(fmt.Sprintf("labels=%t", labels), func(t *testing.T) {
+			vec := NewCounterVec(CounterOpts{Name: "collisions", Help: "Concurrent collisions."}, []string{"code"})
+			vec.hashAdd = func(uint64, string) uint64 { return 1 }
+			vec.hashAddByte = func(h uint64, _ byte) uint64 { return h }
+			get := func(code string) Counter {
+				if labels {
+					return vec.With(Labels{"code": code})
+				}
+				return vec.WithLabelValues(code)
+			}
+			stable := get("stable")
+			get("other")
+			const readers, iterations = 4, 1000
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range readers {
+				wg.Go(func() {
+					<-start
+					for range iterations {
+						metric := get("stable")
+						if metric != stable {
+							t.Error("lookup replaced a live metric")
+						}
+						metric.Inc()
+					}
+				})
+			}
+			wg.Go(func() {
+				<-start
+				for i := range iterations {
+					code := strconv.Itoa(i % 7)
+					get(code)
+					vec.DeleteLabelValues(code)
+					get(code)
+					vec.Delete(Labels{"code": code})
+					vec.DeletePartialMatch(Labels{"code": "other"})
+					get("other")
+				}
+			})
+			close(start)
+			wg.Wait()
+			var out dto.Metric
+			if err := stable.Write(&out); err != nil {
+				t.Fatal(err)
+			}
+			if got := out.GetCounter().GetValue(); got != readers*iterations {
+				t.Fatalf("counter value %v, want %d", got, readers*iterations)
+			}
+		})
 	}
 }
 
@@ -604,8 +663,8 @@ func TestCurryVecWithConstraints(t *testing.T) {
 func testCurryVec(t *testing.T, vec *CounterVec) {
 	assertMetrics := func(t *testing.T) {
 		n := 0
-		for _, m := range vec.metrics {
-			n += len(m)
+		for _, m := range vec.allMetrics() {
+			n += len(m.entries())
 		}
 		if n != 2 {
 			t.Error("expected two metrics, got", n)
@@ -631,7 +690,7 @@ func testCurryVec(t *testing.T, vec *CounterVec) {
 	}
 
 	assertNoMetric := func(t *testing.T) {
-		if n := len(vec.metrics); n != 0 {
+		if n := collectCount(vec); n != 0 {
 			t.Error("expected no metrics, got", n)
 		}
 	}
@@ -801,8 +860,8 @@ func testCurryVec(t *testing.T, vec *CounterVec) {
 func testConstrainedCurryVec(t *testing.T, vec *CounterVec, constraint func(string) string) {
 	assertMetrics := func(t *testing.T) {
 		n := 0
-		for _, m := range vec.metrics {
-			n += len(m)
+		for _, m := range vec.allMetrics() {
+			n += len(m.entries())
 		}
 		if n != 2 {
 			t.Error("expected two metrics, got", n)
@@ -842,7 +901,7 @@ func testConstrainedCurryVec(t *testing.T, vec *CounterVec, constraint func(stri
 	}
 
 	assertNoMetric := func(t *testing.T) {
-		if n := len(vec.metrics); n != 0 {
+		if n := collectCount(vec); n != 0 {
 			t.Error("expected no metrics, got", n)
 		}
 	}
@@ -1225,6 +1284,86 @@ func TestTTLCachedChildKeepsAlive(t *testing.T) {
 	})
 }
 
+// pausedTTLMetric suspends a live lookup before refreshing its access time.
+type pausedTTLMetric struct {
+	Metric
+	accessed atomic.Int64
+	pause    atomic.Bool
+	entered  chan struct{}
+	resume   chan struct{}
+}
+
+func (m *pausedTTLMetric) lastAccessed() int64 { return m.accessed.Load() }
+
+func (m *pausedTTLMetric) touch() {
+	if m.pause.CompareAndSwap(true, false) {
+		close(m.entered)
+		<-m.resume
+	}
+	m.accessed.Store(time.Now().UnixMilli())
+}
+
+func TestTTLConcurrentRefreshAndCleanup(t *testing.T) {
+	for _, labels := range []bool{false, true} {
+		t.Run(fmt.Sprintf("labels=%t", labels), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vec := V2.NewMetricVec(MetricVecOpts{
+					Desc: NewDesc("ttl_refresh", "Concurrent TTL refresh.", []string{"code"}, nil),
+					TTL:  time.Second,
+					NewMetric: func(lvs ...string) Metric {
+						m := &pausedTTLMetric{
+							Metric:  NewGauge(GaugeOpts{Name: "ttl_refresh", Help: "Concurrent TTL refresh.", ConstLabels: Labels{"code": lvs[0]}}),
+							entered: make(chan struct{}), resume: make(chan struct{}),
+						}
+						m.touch()
+						return m
+					},
+				})
+				get := func() Metric {
+					var metric Metric
+					var err error
+					if labels {
+						metric, err = vec.GetMetricWith(Labels{"code": "200"})
+					} else {
+						metric, err = vec.GetMetricWithLabelValues("200")
+					}
+					if err != nil {
+						t.Error(err)
+					}
+					return metric
+				}
+				old := get().(*pausedTTLMetric)
+				time.Sleep(500 * time.Millisecond)
+				old.pause.Store(true)
+				result := make(chan Metric, 1)
+				go func() { result <- get() }()
+				<-old.entered
+				time.Sleep(501 * time.Millisecond)
+
+				// If cleanup can acquire the mutex, finish it before the refresh.
+				// Otherwise let the protected refresh finish before cleanup.
+				cleaned := 0
+				unprotected := vec.mtx.TryLock()
+				if unprotected {
+					vec.mtx.Unlock()
+					cleaned = vec.CleanupExpired()
+				}
+				close(old.resume)
+				got := <-result
+				if !unprotected {
+					cleaned = vec.CleanupExpired()
+				}
+				if got != old || cleaned != 0 || get() != old {
+					t.Fatalf("live lookup lost to cleanup: returned original %t, cleaned %d", got == old, cleaned)
+				}
+				if got := collectCount(vec); got != 1 {
+					t.Fatalf("collected %d metrics after refresh, want 1", got)
+				}
+			})
+		})
+	}
+}
+
 func TestTTLRefreshPreventsExpiration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ttl := 150 * time.Millisecond
@@ -1503,7 +1642,8 @@ func TestTTLWithCollisions(t *testing.T) {
 		if got := collectCount(vec); got != 1 {
 			t.Fatalf("expected one surviving collided metric, got %d", got)
 		}
-		for _, bucket := range vec.metrics {
+		for _, node := range vec.allMetrics() {
+			bucket := node.entries()
 			if len(bucket) != 1 {
 				t.Fatalf("expected one entry after compaction, got %d", len(bucket))
 			}
@@ -1538,8 +1678,8 @@ func TestTTLWithCollisions(t *testing.T) {
 		if cleaned := vec.CleanupExpired(); cleaned != 3 {
 			t.Fatalf("expected all 3 collided metrics cleaned, got %d", cleaned)
 		}
-		if len(vec.metrics) != 0 {
-			t.Fatalf("expected empty metrics map after cleaning all collided entries, got %d buckets", len(vec.metrics))
+		if vec.metrics.root.Load() != nil {
+			t.Fatal("expected empty metrics map after cleaning all collided entries")
 		}
 	})
 }
@@ -1619,4 +1759,15 @@ func TestRegistryGatherCallsCleanup(t *testing.T) {
 	if wrapped.calls != 1 {
 		t.Fatalf("Gather must CleanupExpired through wrapping collectors, got %d calls", wrapped.calls)
 	}
+}
+
+// entries exposes a bucket to the storage assertions.
+func (n *metricTrieNode) entries() []metricWithLabelValues {
+	if n == nil {
+		return nil
+	}
+	if bucket, ok := n.value.(*metricTrieCollision); ok {
+		return bucket.metrics
+	}
+	return []metricWithLabelValues{{values: n.values, metric: n.metric()}}
 }
