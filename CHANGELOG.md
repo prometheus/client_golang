@@ -9,6 +9,7 @@
 * [BUGFIX] promlint: `New` now accepts quoted UTF-8 metric and label names in the text input instead of failing with an invalid name error. #2260
 * [BUGFIX] prometheus: `NewSummary` and `SummaryVec` now panic when a summary with `Objectives` has a `MaxAge` shorter than `AgeBuckets` nanoseconds, instead of hanging forever in the first `Observe` or `Write`. #2274
 * [BUGFIX] promlint: The duplicate metric check now also reports metrics whose labels are equal but listed in a different order, or differ only by labels with an empty value. #2233
+* [BUGFIX] testutil: The `Gather…`, `Collect…`, `TransactionalGatherAndCompare` and `ScrapeAndCompare` helpers now treat an empty, non-nil list of metric names like no names and use all metrics. Before, they used no metrics at all, so `GatherAndCompare`, `CollectAndCompare`, `TransactionalGatherAndCompare` and `ScrapeAndCompare` passed for any input and `GatherAndCount` returned 0. #2292
 
 ## 1.24.1 / 2026-07-23
 

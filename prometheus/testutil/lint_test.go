@@ -68,4 +68,13 @@ func TestCollectAndLintBad(t *testing.T) {
 		// the time of writing this test are flagged.
 		t.Error("Not enough lint problems found.")
 	}
+
+	// An empty, non-nil list of names must lint all metrics instead of none.
+	problems, err = CollectAndLint(cnt, []string{}...)
+	if err != nil {
+		t.Error("Unexpected error:", err)
+	}
+	if len(problems) < 5 {
+		t.Error("Not enough lint problems found with an empty list of metric names.")
+	}
 }
