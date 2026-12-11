@@ -565,6 +565,24 @@ func TestCurryVecWithConstraints(t *testing.T) {
 		})
 		testConstrainedCurryVec(t, vec, constraint)
 	})
+	t.Run("constraint producing invalid UTF-8", func(t *testing.T) {
+		vec := V2.NewCounterVec(CounterVecOpts{
+			CounterOpts: CounterOpts{
+				Name: "test",
+				Help: "helpless",
+			},
+			VariableLabels: ConstrainedLabels{
+				{Name: "one"},
+				{Name: "two"},
+				{Name: "three", Constraint: func(s string) string { return s + "\xff" }},
+			},
+		})
+		if _, err := vec.CurryWith(Labels{"three": "3"}); err == nil {
+			t.Error("currying unexpectedly succeeded")
+		} else if err.Error() != `label three: value "3\xff" is not valid UTF-8` {
+			t.Error("currying returned unexpected error:", err)
+		}
+	})
 	t.Run("wrong number of label values", func(t *testing.T) {
 		vec := V2.NewCounterVec(CounterVecOpts{
 			CounterOpts: CounterOpts{
@@ -796,6 +814,17 @@ func testCurryVec(t *testing.T, vec *CounterVec) {
 			t.Error("currying returned unexpected error:", err)
 		}
 	})
+	t.Run("invalid UTF-8 label value", func(t *testing.T) {
+		if _, err := vec.CurryWith(Labels{"one": "\xff"}); err == nil {
+			t.Error("currying with an invalid UTF-8 label value unexpectedly succeeded")
+		} else if err.Error() != `label one: value "\xff" is not valid UTF-8` {
+			t.Error("currying returned unexpected error:", err)
+		}
+		expectPanic(t, func() {
+			vec.MustCurryWith(Labels{"one": "\xff"})
+		}, "MustCurryWith with an invalid UTF-8 label value did not panic")
+		assertNoMetric(t)
+	})
 }
 
 func testConstrainedCurryVec(t *testing.T, vec *CounterVec, constraint func(string) string) {
@@ -1000,6 +1029,24 @@ func testConstrainedCurryVec(t *testing.T, vec *CounterVec, constraint func(stri
 		} else if err.Error() != "1 unknown label(s) found during currying" {
 			t.Error("currying returned unexpected error:", err)
 		}
+	})
+	t.Run("invalid UTF-8 label value", func(t *testing.T) {
+		// The constraint is applied before the UTF-8 check, so a value
+		// that the constraint turns into valid UTF-8 is accepted.
+		c1, err := vec.CurryWith(Labels{"three": "\xff"})
+		if err != nil {
+			t.Fatal("currying a constrained label with an invalid UTF-8 value failed:", err)
+		}
+		c1.WithLabelValues("1", "2").Inc()
+		if !c1.DeleteLabelValues("1", "2") {
+			t.Error("deletion failed")
+		}
+		if _, err := vec.CurryWith(Labels{"one": "\xff"}); err == nil {
+			t.Error("currying an unconstrained label with an invalid UTF-8 value unexpectedly succeeded")
+		} else if err.Error() != `label one: value "\xff" is not valid UTF-8` {
+			t.Error("currying returned unexpected error:", err)
+		}
+		assertNoMetric(t)
 	})
 }
 
