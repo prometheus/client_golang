@@ -16,6 +16,7 @@ package prometheus
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"strconv"
 	"testing"
 	"testing/synctest"
@@ -221,6 +222,39 @@ func TestDeletePartialMatchWithCollisions(t *testing.T) {
 	}
 	if got := remainingValues(); len(got) != 0 {
 		t.Errorf("remaining metrics = %v, want none", got)
+	}
+}
+
+// TestDeletePartialMatchReleasesMemory checks that deleting most series from a
+// vector releases the memory that held them. Go maps never shrink on delete,
+// so the vector has to give up the oversized map itself.
+func TestDeletePartialMatchReleasesMemory(t *testing.T) {
+	heapAlloc := func() uint64 {
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+
+	vec := NewCounterVec(CounterOpts{Name: "test", Help: "helpless"}, []string{"group", "id"})
+	before := heapAlloc()
+	const n = 100_000
+	for i := range n {
+		vec.WithLabelValues("expired", strconv.Itoa(i)).Inc()
+	}
+	vec.WithLabelValues("live", "0").Inc()
+	full := heapAlloc()
+
+	if got := vec.DeletePartialMatch(Labels{"group": "expired"}); got != n {
+		t.Fatalf("DeletePartialMatch() = %d, want %d", got, n)
+	}
+	after := heapAlloc()
+	runtime.KeepAlive(vec)
+
+	// The series took up full-before bytes. Allow 1% of that to stay
+	// behind for the surviving series and runtime noise.
+	if retained, limit := int64(after)-int64(before), int64(full-before)/100; retained > limit {
+		t.Errorf("%d bytes still held after deleting %d of %d series, want at most %d", retained, n, n+1, limit)
 	}
 }
 
