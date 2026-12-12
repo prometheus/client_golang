@@ -23,6 +23,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1051,4 +1052,28 @@ func TestSnappyDecodeMiddleware(t *testing.T) {
 			t.Fatalf("expected error message about corrupt input, got: %s", body)
 		}
 	})
+}
+
+// TestNewWriteHandler_DefaultMiddlewareUsesLogger checks that the default
+// SnappyDecodeMiddleware logs to the logger given with WithWriteHandlerLogger.
+func TestNewWriteHandler_DefaultMiddlewareUsesLogger(t *testing.T) {
+	var msgs []string
+	logger := slog.New(&testLogHandler{onRecord: func(r slog.Record) {
+		msgs = append(msgs, r.Message)
+	}})
+	h := NewWriteHandler(&asyncResponseStore{}, MessageTypes{WriteV2MessageType}, WithWriteHandlerLogger(logger))
+
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("test")))
+	r.Header.Set("Content-Type", ContentTypeHeader(WriteV2MessageType, WriteModeNone))
+	r.Header.Set("Content-Encoding", "gzip")
+	rw := httptest.NewRecorder()
+
+	h.ServeHTTP(rw, r)
+
+	if rw.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected status 415, got %d", rw.Code)
+	}
+	if !slices.Contains(msgs, "Error decoding remote write request") {
+		t.Errorf("expected the decode error to be logged, got %q", msgs)
+	}
 }
