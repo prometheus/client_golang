@@ -1236,8 +1236,8 @@ func TestAPIs(t *testing.T) {
 					"numSeries":     18476,
 					"numLabelPairs": 4301,
 					"chunkCount":    72692,
-					"minTime":       1634644800304,
-					"maxTime":       1634650590304,
+					"minTime":       int64(1634644800304),
+					"maxTime":       int64(1634650590304),
 				},
 				"seriesCountByMetricName": []any{
 					map[string]any{
@@ -1342,15 +1342,15 @@ func TestAPIs(t *testing.T) {
 				"blocks": []any{
 					map[string]any{
 						"ulid":    "01AAAAAAAAAAAAAAAAAAAAAA00",
-						"minTime": 1750860000000,
-						"maxTime": 1750867200000,
+						"minTime": int64(1750860000000),
+						"maxTime": int64(1750867200000),
 						"stats": map[string]any{
-							"numSamples":                        9000000000,
-							"numFloatSamples":                   5000000000,
-							"numHistogramSamples":               4000000000,
-							"numSeries":                         4400000000,
-							"numChunks":                         4500000000,
-							"numTombstones":                     4300000000,
+							"numSamples":                        int64(9000000000),
+							"numFloatSamples":                   int64(5000000000),
+							"numHistogramSamples":               int64(4000000000),
+							"numSeries":                         int64(4400000000),
+							"numChunks":                         int64(4500000000),
+							"numTombstones":                     int64(4300000000),
 							"someFutureStatUnknownToThisClient": 42,
 						},
 						"compaction": map[string]any{
@@ -1364,13 +1364,13 @@ func TestAPIs(t *testing.T) {
 							"parents": []any{
 								map[string]any{
 									"ulid":    "01AAAAAAAAAAAAAAAAAAAAAA01",
-									"minTime": 1750853000000,
-									"maxTime": 1750860000000,
+									"minTime": int64(1750853000000),
+									"maxTime": int64(1750860000000),
 								},
 								map[string]any{
 									"ulid":    "01AAAAAAAAAAAAAAAAAAAAAA02",
-									"minTime": 1750860000000,
-									"maxTime": 1750867200000,
+									"minTime": int64(1750860000000),
+									"maxTime": int64(1750867200000),
 								},
 							},
 							"failed": true,
@@ -1385,8 +1385,8 @@ func TestAPIs(t *testing.T) {
 					},
 					map[string]any{
 						"ulid":    "01JZ8JKZY6XSK3PTDP9ZKRWT60",
-						"minTime": 1750860620060,
-						"maxTime": 1750867200000,
+						"minTime": int64(1750860620060),
+						"maxTime": int64(1750867200000),
 						"compaction": map[string]any{
 							"level": 1,
 							"sources": []any{

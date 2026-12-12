@@ -372,11 +372,11 @@ type TSDBResult struct {
 
 // TSDBHeadStats contains TSDB stats
 type TSDBHeadStats struct {
-	NumSeries     int `json:"numSeries"`
-	NumLabelPairs int `json:"numLabelPairs"`
-	ChunkCount    int `json:"chunkCount"`
-	MinTime       int `json:"minTime"`
-	MaxTime       int `json:"maxTime"`
+	NumSeries     int   `json:"numSeries"`
+	NumLabelPairs int   `json:"numLabelPairs"`
+	ChunkCount    int   `json:"chunkCount"`
+	MinTime       int64 `json:"minTime"`
+	MaxTime       int64 `json:"maxTime"`
 }
 
 // TSDBBlocksResult contains the result from querying the tsdb blocks endpoint.
