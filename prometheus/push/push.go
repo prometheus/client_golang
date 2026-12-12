@@ -187,6 +187,10 @@ func (p *Pusher) Error() error {
 // labels in the grouping key that are already contained in the metrics to push
 // will lead to an error.
 //
+// Grouping label names that do not match the legacy syntax require Pushgateway
+// 1.11.0 or later with --push.enable-utf8-names. Without this flag, the
+// Pushgateway stores the escaped name literally.
+//
 // For convenience, this method returns a pointer to the Pusher itself.
 func (p *Pusher) Grouping(name, value string) *Pusher {
 	if p.error == nil {
