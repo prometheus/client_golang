@@ -187,6 +187,10 @@ func (p *Pusher) Error() error {
 // labels in the grouping key that are already contained in the metrics to push
 // will lead to an error.
 //
+// Grouping label names that do not match the legacy syntax require Pushgateway
+// 1.11.0 or later with --push.enable-utf8-names. Without this flag, the
+// Pushgateway stores the escaped name literally.
+//
 // For convenience, this method returns a pointer to the Pusher itself.
 func (p *Pusher) Grouping(name, value string) *Pusher {
 	if p.error == nil {
@@ -339,6 +343,8 @@ func (p *Pusher) push(ctx context.Context, method string) error {
 // label value will be encoded as base64 just with a single `=` padding character
 // (to avoid an empty path component). Other special characters use url.PathEscape for
 // compatibility with older versions of the Pushgateway and better readability.
+// Grouping label names that are not valid legacy label names are escaped with
+// the U__ value encoding understood by the Pushgateway.
 func (p *Pusher) fullURL() string {
 	urlComponents := []string{}
 	if encodedJob, base64 := encodeComponent(p.job); base64 {
@@ -347,6 +353,10 @@ func (p *Pusher) fullURL() string {
 		urlComponents = append(urlComponents, "job", encodedJob)
 	}
 	for ln, lv := range p.grouping {
+		// Label names that are not valid legacy names use the Pushgateway's
+		// U__ escaping so that characters like '/' or '?' stay in their path
+		// component.
+		ln = model.EscapeName(ln, model.ValueEncodingEscaping)
 		if encodedLV, base64 := encodeComponent(lv); base64 {
 			urlComponents = append(urlComponents, ln+base64Suffix, encodedLV)
 		} else {
