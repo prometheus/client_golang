@@ -452,6 +452,8 @@ type writeHandlerOpts struct {
 	logger        *slog.Logger
 	middlewares   []func(http.Handler) http.Handler
 	acceptedModes WriteModes
+	// middlewaresSet is true when WithWriteHandlerMiddlewares replaced the default middlewares.
+	middlewaresSet bool
 }
 
 // WriteHandlerOption represents an option for the write handler.
@@ -481,6 +483,7 @@ func WithWriteHandlerAcceptedModes(modes WriteModes) WriteHandlerOption {
 func WithWriteHandlerMiddlewares(middlewares ...func(http.Handler) http.Handler) WriteHandlerOption {
 	return func(o *writeHandlerOpts) {
 		o.middlewares = middlewares
+		o.middlewaresSet = true
 	}
 }
 
@@ -564,11 +567,15 @@ func SnappyDecodeMiddleware(logger *slog.Logger) func(http.Handler) http.Handler
 func NewWriteHandler(store writeStorage, acceptedMessageTypes MessageTypes, opts ...WriteHandlerOption) http.Handler {
 	o := writeHandlerOpts{
 		logger:        slog.New(nopSlogHandler{}),
-		middlewares:   []func(http.Handler) http.Handler{SnappyDecodeMiddleware(slog.New(nopSlogHandler{}))},
 		acceptedModes: AllWriteModes,
 	}
 	for _, opt := range opts {
 		opt(&o)
+	}
+	if !o.middlewaresSet {
+		// Built after the options, so the default middleware logs to the
+		// logger given with WithWriteHandlerLogger.
+		o.middlewares = []func(http.Handler) http.Handler{SnappyDecodeMiddleware(o.logger)}
 	}
 
 	h := &writeHandler{
