@@ -1806,7 +1806,7 @@ func (n *nativeExemplars) addExemplar(e *dto.Exemplar) {
 		ot    = time.Time{} // Oldest timestamp seen. Initial value doesn't matter as we replace it due to otIdx == -1 in the loop.
 		otIdx = -1          // Index of the exemplar with the oldest timestamp.
 
-		md = -1.0 // Logarithm of the delta of the closest pair of exemplars.
+		md = -1.0 // Distance of the closest pair of exemplars, see exemplarDistance.
 
 		// The insertion point of the new exemplar in the exemplars slice after insertion.
 		// This is calculated purely based on the order of the exemplars by value.
@@ -1831,8 +1831,8 @@ func (n *nativeExemplars) addExemplar(e *dto.Exemplar) {
 		//      (nIdx-1, nIdx) or (nIdx, nIdx+1) and set rIdx to nIdx-1 or nIdx accordingly to
 		//      keep the spread of exemplars by value; otherwise we keep rIdx as it is.
 		rIdx = -1
-		cLog float64 // Logarithm of the current exemplar.
-		pLog float64 // Logarithm of the previous exemplar.
+		cLog float64 // Logarithm of the absolute value of the current exemplar.
+		pLog float64 // Logarithm of the absolute value of the previous exemplar.
 	)
 
 	for i, exemplar := range n.exemplars {
@@ -1849,11 +1849,11 @@ func (n *nativeExemplars) addExemplar(e *dto.Exemplar) {
 
 		// Find the two closest exemplars and pick the one the with older timestamp.
 		pLog = cLog
-		cLog = math.Log(exemplar.GetValue())
+		cLog = math.Log(math.Abs(exemplar.GetValue()))
 		if i == 0 {
 			continue
 		}
-		diff := math.Abs(cLog - pLog)
+		diff := exemplarDistance(n.exemplars[i-1].GetValue(), exemplar.GetValue(), pLog, cLog)
 		if md == -1 || diff < md {
 			// The closest exemplar pair is at index: i-1, i.
 			// Choose the exemplar with the older timestamp for replacement.
@@ -1883,9 +1883,10 @@ func (n *nativeExemplars) addExemplar(e *dto.Exemplar) {
 		// In the previous for loop, when calculating the closest pair of exemplars,
 		// we did not take into account the newly inserted exemplar.
 		// So we need to calculate with the newly inserted exemplar again.
-		elog := math.Log(e.GetValue())
+		elog := math.Log(math.Abs(e.GetValue()))
 		if nIdx > 0 {
-			diff := math.Abs(elog - math.Log(n.exemplars[nIdx-1].GetValue()))
+			pv := n.exemplars[nIdx-1].GetValue()
+			diff := exemplarDistance(pv, e.GetValue(), math.Log(math.Abs(pv)), elog)
 			if diff < md {
 				// The value we are about to insert is closer to the previous exemplar at the insertion point than what we calculated before in rIdx.
 				//                                            v--rIdx
@@ -1897,7 +1898,8 @@ func (n *nativeExemplars) addExemplar(e *dto.Exemplar) {
 			}
 		}
 		if nIdx < len(n.exemplars) {
-			diff := math.Abs(math.Log(n.exemplars[nIdx].GetValue()) - elog)
+			nv := n.exemplars[nIdx].GetValue()
+			diff := exemplarDistance(e.GetValue(), nv, elog, math.Log(math.Abs(nv)))
 			if diff < md {
 				// The value we are about to insert is closer to the next exemplar at the insertion point than what we calculated before in rIdx.
 				//                                            v--rIdx
@@ -1918,6 +1920,22 @@ func (n *nativeExemplars) addExemplar(e *dto.Exemplar) {
 	case rIdx > nIdx:
 		n.exemplars = append(n.exemplars[:nIdx], append([]*dto.Exemplar{e}, append(n.exemplars[nIdx:rIdx], n.exemplars[rIdx+1:]...)...)...)
 	}
+}
+
+// exemplarDistance returns the distance between the exemplar values a and b
+// on a logarithmic scale, given logA = log(|a|) and logB = log(|b|). Equal
+// values, including two zeros or two infinities, are 0 apart. Values of
+// different sign, and zero and a non-zero value, are infinitely far apart, like
+// the positive, negative and zero buckets of a native histogram.
+func exemplarDistance(a, b, logA, logB float64) float64 {
+	switch {
+	case a == b:
+		return 0
+	case (a < 0) != (b < 0):
+		return math.Inf(1)
+	}
+	// If only one of the values is zero, its logarithm is -Inf and so is the distance +Inf.
+	return math.Abs(logB - logA)
 }
 
 type constNativeHistogram struct {
