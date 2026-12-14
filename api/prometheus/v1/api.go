@@ -20,10 +20,13 @@ import (
 	gojson "encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -1064,6 +1067,10 @@ func (h *apiClientImpl) URL(ep string, args map[string]string) *url.URL {
 }
 
 func (h *apiClientImpl) Do(ctx context.Context, req *http.Request, into any) (*http.Response, Warnings, Infos, error) {
+	if sc, ok := h.client.(api.StreamClient); ok {
+		return h.doStream(ctx, sc, req, into)
+	}
+
 	resp, body, err := h.client.Do(ctx, req)
 	if err != nil {
 		return resp, nil, nil, err
@@ -1073,44 +1080,7 @@ func (h *apiClientImpl) Do(ctx context.Context, req *http.Request, into any) (*h
 
 	// Error response code, always return an error.
 	if code/100 != 2 {
-		// Generic HTTP error.
-		if !apiError(code) {
-			errorType, errorMsg := errorTypeAndMsgFor(resp)
-			return resp, nil, nil, &Error{
-				Type:   errorType,
-				Msg:    errorMsg,
-				Detail: string(body),
-			}
-		}
-
-		// API response error.
-		// Decode to get warnings, info, errorType/error, ignoring `into` object.
-		result := apiResponse{Data: &gojson.RawMessage{}}
-		if jsonErr := gojson.Unmarshal(body, &result); jsonErr != nil {
-			errorType, errorMsg := errorTypeAndMsgFor(resp)
-			return resp, nil, nil, &Error{
-				Type:   errorType,
-				Msg:    errorMsg,
-				Detail: string(body),
-			}
-		}
-		if result.Status == "success" {
-			return resp, result.Warnings, result.Infos, &Error{
-				Type: ErrBadResponse,
-				Msg:  "inconsistent body for response code",
-			}
-		}
-		// Match errorTypeAndMsgFor() if errorType/error message is unset in response.
-		if result.ErrorType == "" {
-			result.ErrorType = ErrClient
-		}
-		if result.Error == "" {
-			result.Error = fmt.Sprintf("client error: %d", code)
-		}
-		return resp, result.Warnings, result.Infos, &Error{
-			Type: result.ErrorType,
-			Msg:  result.Error,
-		}
+		return handleErrorResponse(resp, body)
 	}
 
 	// If no into type was provided, tolerate arbitrary data.
@@ -1149,6 +1119,200 @@ func (h *apiClientImpl) Do(ctx context.Context, req *http.Request, into any) (*h
 	}
 
 	return resp, result.Warnings, result.Infos, err
+}
+
+func (h *apiClientImpl) doStream(ctx context.Context, sc api.StreamClient, req *http.Request, into any) (*http.Response, Warnings, Infos, error) {
+	resp, err := sc.DoStream(ctx, req)
+	if err != nil {
+		return resp, nil, nil, err
+	}
+
+	effectiveCtx := ctx
+	if effectiveCtx == nil {
+		effectiveCtx = req.Context()
+	}
+
+	var closeBody func()
+	if resp.Body != nil {
+		closeBody = sync.OnceFunc(func() {
+			_ = resp.Body.Close()
+		})
+		defer closeBody()
+	}
+
+	var canceled atomic.Bool
+	if effectiveCtx != nil && effectiveCtx.Done() != nil && closeBody != nil {
+		stop := context.AfterFunc(effectiveCtx, func() {
+			canceled.Store(true)
+			closeBody()
+		})
+		defer stop()
+	}
+
+	code := resp.StatusCode
+
+	// Error response code, always return an error.
+	if code/100 != 2 {
+		var body []byte
+		var readErr error
+		if resp.Body != nil {
+			body, readErr = io.ReadAll(resp.Body)
+		}
+		if canceled.Load() || (readErr != nil && effectiveCtx != nil && effectiveCtx.Err() != nil) {
+			return resp, nil, nil, effectiveCtx.Err()
+		}
+		if readErr != nil {
+			return resp, nil, nil, readErr
+		}
+		return handleErrorResponse(resp, body)
+	}
+
+	// If no into type was provided, tolerate arbitrary data.
+	if into == nil {
+		into = &gojson.RawMessage{}
+	}
+	_, untypedInto := into.(*gojson.RawMessage)
+
+	// If the response indicated no content, and no specific typed data was expected, return early.
+	if http.StatusNoContent == code && untypedInto {
+		if resp.Body != nil && !canceled.Load() {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		}
+		return resp, nil, nil, nil
+	}
+
+	if resp.Body == nil {
+		return resp, nil, nil, &Error{
+			Type: ErrBadResponse,
+			Msg:  io.EOF.Error(),
+		}
+	}
+
+	bodyReader := &errTrackingReader{r: resp.Body}
+	dec := gojson.NewDecoder(bodyReader)
+
+	dataTarget := into
+	var dataCapture *unmarshalerCapture
+	if !untypedInto {
+		if u, ok := into.(gojson.Unmarshaler); ok {
+			dataCapture = &unmarshalerCapture{u: u}
+			dataTarget = dataCapture
+		}
+	}
+
+	result := apiResponse{Data: dataTarget}
+	jsonErr := dec.Decode(&result)
+	if jsonErr == nil {
+		// Reject trailing tokens (matching json.Unmarshal) and consume trailing
+		// whitespace up to EOF so HTTP keep-alive connections can be reused.
+		if _, err := dec.Token(); err != io.EOF {
+			if err == nil {
+				jsonErr = errors.New("invalid character after top-level value")
+			} else {
+				jsonErr = err
+			}
+		}
+	}
+	if jsonErr == nil && dataCapture != nil && dataCapture.err != nil {
+		jsonErr = dataCapture.err
+	}
+
+	if canceled.Load() || ((jsonErr != nil || bodyReader.err != nil) && effectiveCtx != nil && effectiveCtx.Err() != nil) {
+		return resp, nil, nil, effectiveCtx.Err()
+	}
+	if bodyReader.err != nil {
+		return resp, nil, nil, bodyReader.err
+	}
+	if jsonErr != nil {
+		return resp, result.Warnings, result.Infos, &Error{
+			Type: ErrBadResponse,
+			Msg:  jsonErr.Error(),
+		}
+	}
+
+	// Ensure any remaining bytes (e.g. chunked terminator) are drained for HTTP keep-alive reuse.
+	if !canceled.Load() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	}
+
+	if result.Status == "error" {
+		// Unexpected with a successful status code, but if the response body indicates an error, return an error.
+		err = &Error{
+			Type: result.ErrorType,
+			Msg:  result.Error,
+		}
+	}
+
+	return resp, result.Warnings, result.Infos, err
+}
+
+func handleErrorResponse(resp *http.Response, body []byte) (*http.Response, Warnings, Infos, error) {
+	code := resp.StatusCode
+
+	// Generic HTTP error.
+	if !apiError(code) {
+		errorType, errorMsg := errorTypeAndMsgFor(resp)
+		return resp, nil, nil, &Error{
+			Type:   errorType,
+			Msg:    errorMsg,
+			Detail: string(body),
+		}
+	}
+
+	// API response error.
+	// Decode to get warnings, info, errorType/error, ignoring `into` object.
+	result := apiResponse{Data: &gojson.RawMessage{}}
+	if jsonErr := gojson.Unmarshal(body, &result); jsonErr != nil {
+		errorType, errorMsg := errorTypeAndMsgFor(resp)
+		return resp, nil, nil, &Error{
+			Type:   errorType,
+			Msg:    errorMsg,
+			Detail: string(body),
+		}
+	}
+	if result.Status == "success" {
+		return resp, result.Warnings, result.Infos, &Error{
+			Type: ErrBadResponse,
+			Msg:  "inconsistent body for response code",
+		}
+	}
+	// Match errorTypeAndMsgFor() if errorType/error message is unset in response.
+	if result.ErrorType == "" {
+		result.ErrorType = ErrClient
+	}
+	if result.Error == "" {
+		result.Error = fmt.Sprintf("client error: %d", code)
+	}
+	return resp, result.Warnings, result.Infos, &Error{
+		Type: result.ErrorType,
+		Msg:  result.Error,
+	}
+}
+
+type errTrackingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errTrackingReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF && e.err == nil {
+		e.err = err
+	}
+	return n, err
+}
+
+// unmarshalerCapture wraps a json.Unmarshaler so that decode errors in the
+// "data" field do not abort decoding of subsequent envelope fields such as
+// "warnings" and "infos".
+type unmarshalerCapture struct {
+	u   gojson.Unmarshaler
+	err error
+}
+
+func (c *unmarshalerCapture) UnmarshalJSON(b []byte) error {
+	c.err = c.u.UnmarshalJSON(b)
+	return nil
 }
 
 // DoGetFallback will attempt to do the request as-is, and on a 403, 405, or
