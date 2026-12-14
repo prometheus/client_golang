@@ -41,9 +41,11 @@ package testutil
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 
@@ -52,6 +54,7 @@ import (
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/internal"
@@ -196,6 +199,7 @@ type CompareOption func(*compareOptions)
 
 type compareOptions struct {
 	metricNames              []string
+	filterMetricNames        bool
 	format                   expfmt.Format
 	ignoreExemplarTimestamps bool
 }
@@ -203,6 +207,7 @@ type compareOptions struct {
 // WithMetricNames configures comparison to only consider metrics with the given names.
 func WithMetricNames(metricNames ...string) CompareOption {
 	return func(o *compareOptions) {
+		o.filterMetricNames = true
 		o.metricNames = append(o.metricNames, metricNames...)
 	}
 }
@@ -239,7 +244,7 @@ func CollectAndCompareWithOptions(c prometheus.Collector, expected io.Reader, op
 // both expected and collected metrics. See https://github.com/prometheus/client_golang/issues/1351.
 func CollectAndCompare(c prometheus.Collector, expected io.Reader, metricNames ...string) error {
 	var opts []CompareOption
-	if len(metricNames) > 0 {
+	if metricNames != nil {
 		opts = append(opts, WithMetricNames(metricNames...))
 	}
 	return CollectAndCompareWithOptions(c, expected, opts...)
@@ -260,7 +265,7 @@ func GatherAndCompareWithOptions(g prometheus.Gatherer, expected io.Reader, opts
 // both expected and gathered metrics. See https://github.com/prometheus/client_golang/issues/1351.
 func GatherAndCompare(g prometheus.Gatherer, expected io.Reader, metricNames ...string) error {
 	var opts []CompareOption
-	if len(metricNames) > 0 {
+	if metricNames != nil {
 		opts = append(opts, WithMetricNames(metricNames...))
 	}
 	return GatherAndCompareWithOptions(g, expected, opts...)
@@ -272,6 +277,9 @@ func TransactionalGatherAndCompareWithOptions(g prometheus.TransactionalGatherer
 	var options compareOptions
 	for _, opt := range opts {
 		opt(&options)
+	}
+	if options.format != "" && options.format.FormatType() == expfmt.TypeUnknown {
+		return fmt.Errorf("unsupported exposition format %q", options.format)
 	}
 
 	got, done, err := g.Gather()
@@ -297,7 +305,7 @@ func TransactionalGatherAndCompareWithOptions(g prometheus.TransactionalGatherer
 // both expected and gathered metrics. See https://github.com/prometheus/client_golang/issues/1351.
 func TransactionalGatherAndCompare(g prometheus.TransactionalGatherer, expected io.Reader, metricNames ...string) error {
 	var opts []CompareOption
-	if len(metricNames) > 0 {
+	if metricNames != nil {
 		opts = append(opts, WithMetricNames(metricNames...))
 	}
 	return TransactionalGatherAndCompareWithOptions(g, expected, opts...)
@@ -387,9 +395,6 @@ func convertReaderToMetricFamilyWithOptions(reader io.Reader, format expfmt.Form
 		if err != nil {
 			return nil, fmt.Errorf("converting reader to metric families failed: %w", err)
 		}
-		if mf.Help == nil {
-			mf.Help = new("")
-		}
 		if existing, ok := byName[mf.GetName()]; ok {
 			existing.Metric = append(existing.Metric, mf.Metric...)
 		} else {
@@ -397,6 +402,7 @@ func convertReaderToMetricFamilyWithOptions(reader io.Reader, format expfmt.Form
 		}
 	}
 
+	sortMetricFamilyLabels(byName)
 	return internal.NormalizeMetricFamilies(byName), nil
 }
 
@@ -404,16 +410,25 @@ func convertReaderToMetricFamilyWithOptions(reader io.Reader, format expfmt.Form
 // them to the `metricNames` provided.
 func compareMetricFamilies(got, expected []*dto.MetricFamily, metricNames ...string) error {
 	var opts compareOptions
-	if len(metricNames) > 0 {
+	if metricNames != nil {
+		opts.filterMetricNames = true
 		opts.metricNames = metricNames
 	}
 	return compareMetricFamiliesWithOptions(got, expected, opts)
 }
 
 func compareMetricFamiliesWithOptions(got, expected []*dto.MetricFamily, options compareOptions) error {
-	if len(options.metricNames) > 0 {
+	if options.filterMetricNames {
 		got = filterMetrics(got, options.metricNames)
-		expected = filterMetrics(expected, options.metricNames)
+		expectedNames := options.metricNames
+		if options.format != "" {
+			scheme := options.format.ToEscapingScheme()
+			expectedNames = make([]string, len(options.metricNames))
+			for i, name := range options.metricNames {
+				expectedNames[i] = model.EscapeName(name, scheme)
+			}
+		}
+		expected = filterMetrics(expected, expectedNames)
 	}
 
 	return compareWithOptions(got, expected, options)
@@ -423,14 +438,17 @@ func compareMetricFamiliesWithOptions(got, expected []*dto.MetricFamily, options
 // compares their string message, and returns an error if they do not match.
 // The error contains the encoded text of both the desired and the actual result.
 func compareWithOptions(got, want []*dto.MetricFamily, options compareOptions) error {
+	if options.format != "" && options.format.FormatType() == expfmt.TypeUnknown {
+		return fmt.Errorf("unsupported exposition format %q", options.format)
+	}
 	format := options.format
 	if format == "" {
 		format = expfmt.NewFormat(expfmt.TypeTextPlain).WithEscapingScheme(model.NoEscaping)
 	}
 
 	if options.ignoreExemplarTimestamps {
-		stripExemplarTimestamps(got)
-		stripExemplarTimestamps(want)
+		got = stripExemplarTimestamps(got)
+		want = stripExemplarTimestamps(want)
 	}
 
 	var gotBuf, wantBuf bytes.Buffer
@@ -461,35 +479,184 @@ func compareWithOptions(got, want []*dto.MetricFamily, options compareOptions) e
 	if diffErr := diff.Diff(gotBuf.String(), wantBuf.String()); diffErr != "" {
 		return errors.New(diffErr)
 	}
+	if format.FormatType() == expfmt.TypeOpenMetrics {
+		if err := compareOpenMetricsExemplars(got, want, format.ToEscapingScheme(), options.ignoreExemplarTimestamps); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func stripExemplarTimestamps(mfs []*dto.MetricFamily) {
+func sortLabelPairs(labels []*dto.LabelPair) {
+	slices.SortFunc(labels, func(a, b *dto.LabelPair) int {
+		return cmp.Compare(a.GetName(), b.GetName())
+	})
+}
+
+func sortMetricFamilyLabels(mfs map[string]*dto.MetricFamily) {
 	for _, mf := range mfs {
 		for _, m := range mf.Metric {
+			sortLabelPairs(m.Label)
 			if m.Counter != nil && m.Counter.Exemplar != nil {
-				ex := proto.Clone(m.Counter.Exemplar).(*dto.Exemplar)
-				ex.Timestamp = nil
-				m.Counter.Exemplar = ex
+				sortLabelPairs(m.Counter.Exemplar.Label)
 			}
 			if m.Histogram != nil {
 				for _, b := range m.Histogram.Bucket {
 					if b.Exemplar != nil {
-						ex := proto.Clone(b.Exemplar).(*dto.Exemplar)
-						ex.Timestamp = nil
-						b.Exemplar = ex
+						sortLabelPairs(b.Exemplar.Label)
 					}
 				}
-				for i, e := range m.Histogram.Exemplars {
+				for _, e := range m.Histogram.Exemplars {
 					if e != nil {
-						ex := proto.Clone(e).(*dto.Exemplar)
-						ex.Timestamp = nil
-						m.Histogram.Exemplars[i] = ex
+						sortLabelPairs(e.Label)
 					}
 				}
 			}
 		}
 	}
+}
+
+func stripExemplarTimestamps(mfs []*dto.MetricFamily) []*dto.MetricFamily {
+	cloned := make([]*dto.MetricFamily, 0, len(mfs))
+	for _, mf := range mfs {
+		if mf == nil {
+			continue
+		}
+		mfCopy := proto.Clone(mf).(*dto.MetricFamily)
+		for _, m := range mfCopy.Metric {
+			if m.Counter != nil && m.Counter.Exemplar != nil {
+				m.Counter.Exemplar.Timestamp = nil
+			}
+			if m.Histogram != nil {
+				for _, b := range m.Histogram.Bucket {
+					if b.Exemplar != nil {
+						b.Exemplar.Timestamp = nil
+					}
+				}
+				for _, e := range m.Histogram.Exemplars {
+					if e != nil {
+						e.Timestamp = nil
+					}
+				}
+			}
+		}
+		cloned = append(cloned, mfCopy)
+	}
+	return cloned
+}
+
+// compareOpenMetricsExemplars verifies exemplar details that expfmt's OpenMetrics
+// encoder drops or truncates in v0.73.0 (empty-label exemplars and nanosecond timestamps).
+func compareOpenMetricsExemplars(got, want []*dto.MetricFamily, scheme model.EscapingScheme, ignoreTimestamps bool) error {
+	indexByName := func(mfs []*dto.MetricFamily) map[string]*dto.MetricFamily {
+		byName := make(map[string]*dto.MetricFamily, len(mfs))
+		for _, mf := range mfs {
+			if mf == nil || len(mf.Metric) == 0 {
+				continue
+			}
+			escaped := proto.Clone(model.EscapeMetricFamily(mf, scheme)).(*dto.MetricFamily)
+			name := escaped.GetName()
+			if existing, ok := byName[name]; ok {
+				existing.Metric = append(existing.Metric, escaped.Metric...)
+			} else {
+				byName[name] = escaped
+			}
+		}
+		sortMetricFamilyLabels(byName)
+		return byName
+	}
+
+	gotMap := indexByName(got)
+	wantMap := indexByName(want)
+	gotSorted := internal.NormalizeMetricFamilies(gotMap)
+	wantSorted := internal.NormalizeMetricFamilies(wantMap)
+	if len(gotSorted) != len(wantSorted) {
+		return fmt.Errorf("metric family count mismatch: got %d, want %d", len(gotSorted), len(wantSorted))
+	}
+	for i := range gotSorted {
+		gmf, wmf := gotSorted[i], wantSorted[i]
+		if len(gmf.Metric) != len(wmf.Metric) {
+			return fmt.Errorf("metric count mismatch for %q: got %d, want %d", gmf.GetName(), len(gmf.Metric), len(wmf.Metric))
+		}
+		for j := range gmf.Metric {
+			gm, wm := gmf.Metric[j], wmf.Metric[j]
+			if gm.Counter != nil && wm.Counter != nil {
+				if err := compareExemplar(gmf.GetName(), "counter", gm.Counter.Exemplar, wm.Counter.Exemplar, ignoreTimestamps); err != nil {
+					return err
+				}
+			}
+			if gm.Histogram != nil && wm.Histogram != nil {
+				gotBuckets := make(map[float64]*dto.Exemplar, len(gm.Histogram.Bucket))
+				wantBuckets := make(map[float64]*dto.Exemplar, len(wm.Histogram.Bucket))
+				boundsMap := make(map[float64]struct{})
+				for _, b := range gm.Histogram.Bucket {
+					if b.Exemplar != nil {
+						gotBuckets[b.GetUpperBound()] = b.Exemplar
+						boundsMap[b.GetUpperBound()] = struct{}{}
+					}
+				}
+				for _, b := range wm.Histogram.Bucket {
+					if b.Exemplar != nil {
+						wantBuckets[b.GetUpperBound()] = b.Exemplar
+						boundsMap[b.GetUpperBound()] = struct{}{}
+					}
+				}
+				bounds := make([]float64, 0, len(boundsMap))
+				for ub := range boundsMap {
+					bounds = append(bounds, ub)
+				}
+				slices.Sort(bounds)
+				for _, ub := range bounds {
+					if err := compareExemplar(gmf.GetName(), fmt.Sprintf("bucket(le=%g)", ub), gotBuckets[ub], wantBuckets[ub], ignoreTimestamps); err != nil {
+						return err
+					}
+				}
+				if len(gm.Histogram.Exemplars) != len(wm.Histogram.Exemplars) {
+					return fmt.Errorf("native histogram exemplar count mismatch for %q: got %d, want %d", gmf.GetName(), len(gm.Histogram.Exemplars), len(wm.Histogram.Exemplars))
+				}
+				for k := range gm.Histogram.Exemplars {
+					if err := compareExemplar(gmf.GetName(), fmt.Sprintf("native[%d]", k), gm.Histogram.Exemplars[k], wm.Histogram.Exemplars[k], ignoreTimestamps); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func compareExemplar(metricName, loc string, got, want *dto.Exemplar, ignoreTimestamps bool) error {
+	if got == nil && want == nil {
+		return nil
+	}
+	if got == nil || want == nil {
+		return fmt.Errorf("exemplar presence mismatch for %s %s: got %v, want %v", metricName, loc, got != nil, want != nil)
+	}
+	if gotVal, wantVal := got.GetValue(), want.GetValue(); gotVal != wantVal && !(math.IsNaN(gotVal) && math.IsNaN(wantVal)) {
+		return fmt.Errorf("exemplar value mismatch for %s %s: got %v, want %v", metricName, loc, gotVal, wantVal)
+	}
+	if len(got.Label) != len(want.Label) {
+		return fmt.Errorf("exemplar label count mismatch for %s %s: got %d, want %d", metricName, loc, len(got.Label), len(want.Label))
+	}
+	for i := range got.Label {
+		if got.Label[i].GetName() != want.Label[i].GetName() || got.Label[i].GetValue() != want.Label[i].GetValue() {
+			return fmt.Errorf("exemplar label mismatch for %s %s: got %s=%q, want %s=%q", metricName, loc, got.Label[i].GetName(), got.Label[i].GetValue(), want.Label[i].GetName(), want.Label[i].GetValue())
+		}
+	}
+	if !ignoreTimestamps && !timestampsEqual(got.Timestamp, want.Timestamp) {
+		return fmt.Errorf("exemplar timestamp mismatch for %s %s: got %v, want %v", metricName, loc, got.Timestamp, want.Timestamp)
+	}
+	return nil
+}
+
+func timestampsEqual(a, b *timestamppb.Timestamp) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.GetSeconds() == b.GetSeconds() && a.GetNanos() == b.GetNanos()
 }
 
 func filterMetrics(metrics []*dto.MetricFamily, names []string) []*dto.MetricFamily {
