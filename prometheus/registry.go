@@ -706,13 +706,25 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 }
 
 // Describe implements Collector.
+//
+// The registry lock is not held while the Describe methods of the registered
+// collectors are called. Therefore, a collector may call Register, Unregister,
+// or any other method of this registry from within its Describe method without
+// deadlocking. The collectors are snapshotted when Describe is called, so a
+// collector registered or unregistered while Describe is running may or may
+// not be described. In particular, a collector unregistering itself is still
+// described by the current call.
 func (r *Registry) Describe(ch chan<- *Desc) {
 	r.mtx.RLock()
-	defer r.mtx.RUnlock()
-
 	// Only report the checked Collectors; unchecked collectors don't report any
 	// Desc.
+	collectors := make([]Collector, 0, len(r.collectorsByID))
 	for _, c := range r.collectorsByID {
+		collectors = append(collectors, c)
+	}
+	r.mtx.RUnlock()
+
+	for _, c := range collectors {
 		c.Describe(ch)
 	}
 }
@@ -780,14 +792,26 @@ func (r *Registry) CleanupExpired() int {
 }
 
 // Collect implements Collector.
+//
+// The registry lock is not held while the Collect methods of the registered
+// collectors are called. Therefore, a collector may call Register, Unregister,
+// or any other method of this registry from within its Collect method without
+// deadlocking. The collectors are snapshotted when Collect is called, so a
+// collector registered or unregistered while Collect is running may or may not
+// be collected. In particular, a collector unregistering itself is still
+// collected by the current call.
 func (r *Registry) Collect(ch chan<- Metric) {
 	r.mtx.RLock()
-	defer r.mtx.RUnlock()
-
+	collectors := make([]Collector, 0, len(r.collectorsByID)+len(r.uncheckedCollectors))
 	for _, c := range r.collectorsByID {
-		c.Collect(ch)
+		collectors = append(collectors, c)
 	}
 	for _, c := range r.uncheckedCollectors {
+		collectors = append(collectors, c)
+	}
+	r.mtx.RUnlock()
+
+	for _, c := range collectors {
 		c.Collect(ch)
 	}
 }
