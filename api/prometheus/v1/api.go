@@ -463,6 +463,7 @@ func (rg *RuleGroup) UnmarshalJSON(b []byte) error {
 	rg.Name = v.Name
 	rg.File = v.File
 	rg.Interval = v.Interval
+	rg.Rules = nil
 
 	for _, rule := range v.Rules {
 		ruleType, err := unmarshalRuleType(rule)
