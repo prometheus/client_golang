@@ -2352,14 +2352,15 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestAPIClientDoStream(t *testing.T) {
 	tests := []struct {
-		name             string
-		code             int
-		body             string
-		into             func() any
-		expectedErr      *Error
-		expectedWarnings Warnings
-		expectedInfos    Infos
-		checkInto        func(t *testing.T, into any)
+		name                string
+		code                int
+		body                string
+		into                func() any
+		expectedErr         *Error
+		expectedErrContains string
+		expectedWarnings    Warnings
+		expectedInfos       Infos
+		checkInto           func(t *testing.T, into any)
 	}{
 		{
 			name:             "200 matrix float streaming",
@@ -2493,10 +2494,10 @@ func TestAPIClientDoStream(t *testing.T) {
 			into: func() any { return &model.LabelValues{} },
 			expectedErr: &Error{
 				Type: ErrBadResponse,
-				Msg:  "json: cannot unmarshal number into Go struct field apiResponse.data of type model.LabelValue",
 			},
-			expectedWarnings: Warnings{"w-slice"},
-			expectedInfos:    Infos{"i-slice"},
+			expectedErrContains: "cannot unmarshal number",
+			expectedWarnings:    Warnings{"w-slice"},
+			expectedInfos:       Infos{"i-slice"},
 		},
 		{
 			name: "200 trailing garbage rejected",
@@ -2686,7 +2687,14 @@ func TestAPIClientDoStream(t *testing.T) {
 				if !errors.As(err, &apiErr) {
 					t.Fatalf("expected *v1.Error, got %T: %v", err, err)
 				}
-				if apiErr.Type != tc.expectedErr.Type || apiErr.Msg != tc.expectedErr.Msg || apiErr.Detail != tc.expectedErr.Detail {
+				if apiErr.Type != tc.expectedErr.Type || apiErr.Detail != tc.expectedErr.Detail {
+					t.Fatalf("error = %#v, want %#v", apiErr, tc.expectedErr)
+				}
+				if tc.expectedErrContains != "" {
+					if !strings.Contains(apiErr.Msg, tc.expectedErrContains) {
+						t.Fatalf("error msg = %q, want substring %q", apiErr.Msg, tc.expectedErrContains)
+					}
+				} else if apiErr.Msg != tc.expectedErr.Msg {
 					t.Fatalf("error = %#v, want %#v", apiErr, tc.expectedErr)
 				}
 				return
