@@ -32,6 +32,86 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+type benchResponseWriter struct {
+	header http.Header
+}
+
+func (w *benchResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+
+func (w *benchResponseWriter) Write(b []byte) (int, error) { return len(b), nil }
+
+func (w *benchResponseWriter) WriteHeader(int) {}
+
+func BenchmarkInstrumentHandler(b *testing.B) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	cases := []struct {
+		name   string
+		labels []string
+	}{
+		{name: "code", labels: []string{"code"}},
+		{name: "code_method", labels: []string{"code", "method"}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			hist := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+				Name: "request_duration_seconds",
+				Help: "Request duration.",
+			}, tc.labels)
+			counter := prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "requests_total",
+				Help: "Requests.",
+			}, tc.labels)
+			handler := InstrumentHandlerCounter(counter, InstrumentHandlerDuration(hist, next))
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/v1/items?q=red", nil)
+			var rw benchResponseWriter
+			b.ReportAllocs()
+			for b.Loop() {
+				handler.ServeHTTP(&rw, req)
+			}
+		})
+	}
+}
+
+type retainingObserverVec struct {
+	*prometheus.HistogramVec
+	retained []prometheus.Labels
+}
+
+func (o *retainingObserverVec) With(l prometheus.Labels) prometheus.Observer {
+	o.retained = append(o.retained, l)
+	return o.HistogramVec.With(l)
+}
+
+func TestInstrumentHandlerDurationCustomObserverVecKeepsLabels(t *testing.T) {
+	hist := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "request_duration_seconds",
+		Help: "Request duration.",
+	}, []string{"code", "method"})
+	obs := &retainingObserverVec{HistogramVec: hist}
+	handler := InstrumentHandlerDuration(obs, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for range 3 {
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+	}
+	if len(obs.retained) != 3 {
+		t.Fatalf("expected 3 retained label maps, got %d", len(obs.retained))
+	}
+	want := prometheus.Labels{"code": "204", "method": "get"}
+	for i, l := range obs.retained {
+		if len(l) != len(want) || l["code"] != want["code"] || l["method"] != want["method"] {
+			t.Errorf("retained labels %d = %v, want %v", i, l, want)
+		}
+	}
+}
+
 func TestInstrumentHandlerReadFromContentLength(t *testing.T) {
 	type copyResult struct {
 		n   int64
@@ -562,7 +642,8 @@ func TestLabels(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if sc.ok {
 				gotCode, gotMethod := checkLabels(sc.varLabels)
-				gotLabels := labels(gotCode, gotMethod, sc.reqMethod, sc.respStatus, sc.extraMethods...)
+				gotLabels := labels(true, gotCode, gotMethod, sc.reqMethod, sc.respStatus, sc.extraMethods...)
+				defer putLabels(true, gotLabels)
 				if !equalLabels(gotLabels, sc.wantLabels) {
 					t.Errorf("wanted labels=%v for counter, got code=%v", sc.wantLabels, gotLabels)
 				}

@@ -70,11 +70,13 @@ func InstrumentRoundTripperCounter(counter *prometheus.CounterVec, next http.Rou
 
 	// Curry the counter with dynamic labels before checking the remaining labels.
 	code, method := checkLabels(counter.MustCurryWith(rtOpts.emptyDynamicLabels()))
+	pool := true
 
 	return func(r *http.Request) (*http.Response, error) {
 		resp, err := next.RoundTrip(r)
 		if err == nil {
-			l := labels(code, method, r.Method, resp.StatusCode, rtOpts.extraMethods...)
+			l := labels(pool, code, method, r.Method, resp.StatusCode, rtOpts.extraMethods...)
+			defer putLabels(pool, l)
 			for label, resolve := range rtOpts.extraLabelsFromRequest {
 				l[label] = resolve(r)
 			}
@@ -113,12 +115,14 @@ func InstrumentRoundTripperDuration(obs prometheus.ObserverVec, next http.RoundT
 
 	// Curry the observer with dynamic labels before checking the remaining labels.
 	code, method := checkLabels(obs.MustCurryWith(rtOpts.emptyDynamicLabels()))
+	pool := poolsLabels(obs)
 
 	return func(r *http.Request) (*http.Response, error) {
 		start := time.Now()
 		resp, err := next.RoundTrip(r)
 		if err == nil {
-			l := labels(code, method, r.Method, resp.StatusCode, rtOpts.extraMethods...)
+			l := labels(pool, code, method, r.Method, resp.StatusCode, rtOpts.extraMethods...)
+			defer putLabels(pool, l)
 			for label, resolve := range rtOpts.extraLabelsFromRequest {
 				l[label] = resolve(r)
 			}
