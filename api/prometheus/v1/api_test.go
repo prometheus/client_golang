@@ -2500,6 +2500,18 @@ func TestAPIClientDoStream(t *testing.T) {
 			expectedInfos:       Infos{"i-slice"},
 		},
 		{
+			name: "200 invalid LabelSet slice element still captures trailing warnings and infos",
+			code: http.StatusOK,
+			body: `{"status":"success","data":[{"__name__":"up"},{"":"bad"}],"warnings":["w-series"],"infos":["i-series"]}`,
+			into: func() any { return &[]model.LabelSet{} },
+			expectedErr: &Error{
+				Type: ErrBadResponse,
+			},
+			expectedErrContains: "is not a valid label name",
+			expectedWarnings:    Warnings{"w-series"},
+			expectedInfos:       Infos{"i-series"},
+		},
+		{
 			name: "200 trailing garbage rejected",
 			code: http.StatusOK,
 			body: `{"status":"success","data":null} garbage`,

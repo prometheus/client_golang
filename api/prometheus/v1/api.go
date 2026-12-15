@@ -1194,10 +1194,8 @@ func (h *apiClientImpl) doStream(ctx context.Context, sc api.StreamClient, req *
 	dataTarget := into
 	var dataCapture *unmarshalerCapture
 	if !untypedInto {
-		if u, ok := into.(gojson.Unmarshaler); ok {
-			dataCapture = &unmarshalerCapture{u: u}
-			dataTarget = dataCapture
-		}
+		dataCapture = &unmarshalerCapture{target: into}
+		dataTarget = dataCapture
 	}
 
 	result := apiResponse{Data: dataTarget}
@@ -1302,16 +1300,20 @@ func (e *errTrackingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// unmarshalerCapture wraps a json.Unmarshaler so that decode errors in the
+// unmarshalerCapture wraps a typed "data" target so that decode errors in the
 // "data" field do not abort decoding of subsequent envelope fields such as
 // "warnings" and "infos".
 type unmarshalerCapture struct {
-	u   gojson.Unmarshaler
-	err error
+	target any
+	err    error
 }
 
 func (c *unmarshalerCapture) UnmarshalJSON(b []byte) error {
-	c.err = c.u.UnmarshalJSON(b)
+	if u, ok := c.target.(gojson.Unmarshaler); ok {
+		c.err = u.UnmarshalJSON(b)
+	} else {
+		c.err = gojson.Unmarshal(b, c.target)
+	}
 	return nil
 }
 
