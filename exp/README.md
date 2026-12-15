@@ -2,10 +2,6 @@
 
 Contains experimental utilities and APIs for Prometheus.
 
-Packages within this module are listed below.
-
-## Remote
-
 This module contains production quality code with explicitly unstable API. Any code in this module can change its API or be removed; use with care.
 
 The intention is that, with maturity some of the packages would graduate to stable version of client_golang module.
@@ -32,7 +28,7 @@ Contains flexible method for building API clients, that can send remote write pr
 	)
     ...
 
-    stats, err := remoteAPI.Write(ctx, remote.WriteV2MessageType, protoWriteReq)
+    stats, err := remoteAPI.Write(ctx, remote.WriteV2MessageType, remote.WriteModeNone, protoWriteReq)
 ```
 
 Also contains handler methods for applications that would like to handle and store remote write requests.
@@ -46,16 +42,17 @@ Also contains handler methods for applications that would like to handle and sto
     )
     ...
     
-    type db {}
+    type db struct{}
 
-    func NewStorage() *db {}
-
-    func (d *db) Store(ctx context.Context, msgType remote.WriteMessageType, req *http.Request) (*remote.WriteResponse, error) {}
+    func (d *db) Store(req *http.Request, msgType remote.WriteMessageType, mode remote.WriteMode) (*remote.WriteResponse, error) {
+        // Decode the already decompressed req.Body according to msgType and mode, then store it.
+        ...
+    }
     ...
 
 	mux := http.NewServeMux()
 
-	remoteWriteHandler := remote.NewHandler(storage, remote.WithHandlerLogger(logger.With("component", "remote_write_handler")))
+	remoteWriteHandler := remote.NewWriteHandler(&db{}, remote.MessageTypes{remote.WriteV2MessageType}, remote.WithWriteHandlerLogger(logger.With("component", "remote_write_handler")))
 	mux.Handle("/api/v1/write", remoteWriteHandler)
 
 	server := &http.Server{

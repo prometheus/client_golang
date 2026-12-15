@@ -478,6 +478,10 @@ func (r *Registry) Unregister(c Collector) bool {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
+	if _, exists := r.collectorsByID[collectorID]; !exists {
+		return false
+	}
+
 	delete(r.collectorsByID, collectorID)
 	if _, exists := r.expiredCleanersByID[collectorID]; exists {
 		delete(r.expiredCleanersByID, collectorID)

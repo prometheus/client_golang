@@ -294,7 +294,9 @@ func (r *API) Write(ctx context.Context, msgType WriteMessageType, mode WriteMod
 				)
 			}
 			// Success!
-			// TODO(bwplotka): Debug log with retry summary?
+			if b.NumRetries() > 0 {
+				r.opts.logger.Debug("successfully sent remote write request after retries", "retries", b.NumRetries())
+			}
 			return accumulatedStats, nil
 		}
 
@@ -304,6 +306,11 @@ func (r *API) Write(ctx context.Context, msgType WriteMessageType, mode WriteMod
 		}
 
 		if !b.Ongoing() {
+			// Ongoing is also false when ctx is canceled. Only log when the
+			// retry limit is what stopped us.
+			if ctx.Err() == nil {
+				r.opts.logger.Error("remote write request failed; retries exhausted", "err", err, "retries", b.NumRetries())
+			}
 			return accumulatedStats, err
 		}
 
@@ -314,7 +321,7 @@ func (r *API) Write(ctx context.Context, msgType WriteMessageType, mode WriteMod
 			writeOpts.retryCallback(retryableErr.error)
 		}
 
-		r.opts.logger.Error("failed to send remote write request; retrying after backoff", "err", err, "backoff", backoffDelay)
+		r.opts.logger.Error("failed to send remote write request; retrying after backoff", "err", err, "backoff", backoffDelay, "retries", b.NumRetries())
 		select {
 		case <-ctx.Done():
 			return accumulatedStats, ctx.Err()
@@ -430,7 +437,7 @@ type writeStorage interface {
 	// except "Content-Type" header which is provided in separate, validated msgType and mode arguments.
 	//
 	// Other headers might be trimmed, depending on the configured middlewares
-	// e.g. a default SnappyMiddleware trims "Content-Encoding" and ensures that
+	// e.g. a default SnappyDecodeMiddleware trims "Content-Encoding" and ensures that
 	// encoded body bytes are already decompressed.
 	Store(req *http.Request, msgType WriteMessageType, mode WriteMode) (_ *WriteResponse, _ error)
 }
@@ -468,9 +475,9 @@ func WithWriteHandlerAcceptedModes(modes WriteModes) WriteHandlerOption {
 
 // WithWriteHandlerMiddlewares returns WriteHandlerOption that allows providing middlewares.
 // Multiple middlewares can be provided and will be applied in the order they are passed.
-// This option replaces the default middlewares (SnappyDecompressorMiddleware), so if
+// This option replaces the default middlewares (SnappyDecodeMiddleware), so if
 // you want to have handler that works with the default Remote Write 2.0 protocol,
-// SnappyDecompressorMiddleware (or any other decompression middleware) needs to be added explicitly.
+// SnappyDecodeMiddleware (or any other decompression middleware) needs to be added explicitly.
 func WithWriteHandlerMiddlewares(middlewares ...func(http.Handler) http.Handler) WriteHandlerOption {
 	return func(o *writeHandlerOpts) {
 		o.middlewares = middlewares
@@ -483,15 +490,30 @@ func WithWriteHandlerMiddlewares(middlewares ...func(http.Handler) http.Handler)
 // All usual payloads should be much smaller than this limit and pass without any problems.
 const maxDecodedSize = 32 * 1024 * 1024
 
+// parseContentEncodings parses RFC 9110 Section 8.4 Content-Encoding header
+// values into individual content-coding tokens, trimming optional whitespace
+// and ignoring empty list elements per RFC 9110 Section 5.6.1.2.
+func parseContentEncodings(values []string) []string {
+	var encodings []string
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			if enc := strings.Trim(part, " \t"); enc != "" {
+				encodings = append(encodings, enc)
+			}
+		}
+	}
+	return encodings
+}
+
 // SnappyDecodeMiddleware returns a middleware that checks if the request body is snappy-encoded and decompresses it.
 // If the request body is not snappy-encoded, it returns an error.
-// Used by default in NewHandler.
+// Used by default in NewWriteHandler.
 func SnappyDecodeMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			enc := r.Header.Get("Content-Encoding")
-			if enc != "" && enc != string(SnappyBlockCompression) {
-				err := fmt.Errorf("%v encoding (compression) is not accepted by this server; only %v is acceptable", enc, SnappyBlockCompression)
+			encodings := parseContentEncodings(r.Header.Values("Content-Encoding"))
+			if len(encodings) > 1 || (len(encodings) == 1 && !strings.EqualFold(encodings[0], string(SnappyBlockCompression))) {
+				err := fmt.Errorf("%v encoding (compression) is not accepted by this server; only %v is acceptable", strings.Join(encodings, ", "), SnappyBlockCompression)
 				logger.Error("Error decoding remote write request", "err", err)
 				w.Header().Set("Accept-Encoding", string(SnappyBlockCompression))
 				http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
@@ -524,9 +546,8 @@ func SnappyDecodeMiddleware(logger *slog.Logger) func(http.Handler) http.Handler
 
 			decompressed, err := snappy.Decode(nil, bodyBytes)
 			if err != nil {
-				// TODO(bwplotka): Add more context to responded error?
 				logger.Error("Error snappy decoding remote write request", "err", err)
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				http.Error(w, fmt.Sprintf("failed to decompress snappy request body: %v", err), http.StatusBadRequest)
 				return
 			}
 
@@ -650,6 +671,7 @@ func (h *writeHandler) writeUnsupportedMediaType(w http.ResponseWriter, err erro
 
 func (h *writeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}

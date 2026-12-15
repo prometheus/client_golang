@@ -944,6 +944,63 @@ func TestRegisterUnregisterCollector(t *testing.T) {
 	}
 }
 
+func TestRegistryUnregisterConcurrentInvariants(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "return_value"
+		if replace {
+			name = "descriptor_tracking"
+		}
+		t.Run(name, func(t *testing.T) {
+			for range 100 {
+				reg := prometheus.NewPedanticRegistry()
+				original := prometheus.NewCounter(prometheus.CounterOpts{Name: "unregister_shared", Help: "A shared descriptor."})
+				reg.MustRegister(original)
+				const workers = 16
+				start := make(chan struct{})
+				results := make(chan bool, workers)
+				var ready sync.WaitGroup
+				ready.Add(workers)
+				for range workers {
+					go func() {
+						ready.Done()
+						<-start
+						results <- reg.Unregister(original)
+					}()
+				}
+				ready.Wait()
+				close(start)
+				successes := 0
+				if <-results {
+					successes++
+				}
+				if replace {
+					replacement := prometheus.NewRegistry()
+					replacement.MustRegister(original, prometheus.NewCounter(prometheus.CounterOpts{Name: "unregister_other", Help: "Another descriptor."}))
+					reg.MustRegister(replacement)
+				}
+				for range workers - 1 {
+					if <-results {
+						successes++
+					}
+				}
+				if !replace && successes != 1 {
+					t.Fatalf("Unregister returned true %d times, want once", successes)
+				}
+				if replace {
+					if _, err := reg.Gather(); err != nil {
+						t.Fatalf("replacement collector lost its descriptors: %v", err)
+					}
+					overlapping := prometheus.NewRegistry()
+					overlapping.MustRegister(original, prometheus.NewCounter(prometheus.CounterOpts{Name: "unregister_third", Help: "A third descriptor."}))
+					if err := reg.Register(overlapping); err == nil {
+						t.Fatal("registered a collector with a descriptor still in use")
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestHistogramVecRegisterGatherConcurrency is an end-to-end test that
 // concurrently calls Observe on random elements of a HistogramVec while the
 // same HistogramVec is registered concurrently and the Gather method of the
@@ -1843,6 +1900,80 @@ func BenchmarkGatherersGather(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// freshDescCollector emits one const gauge per value on every Collect, each
+// with a Desc created during that Collect, like exporters that build their
+// Descs on the fly. It is an unchecked collector, so Describe sends nothing.
+type freshDescCollector struct {
+	values []string
+}
+
+func (c *freshDescCollector) Describe(chan<- *prometheus.Desc) {}
+
+func (c *freshDescCollector) Collect(ch chan<- prometheus.Metric) {
+	for _, v := range c.values {
+		desc := prometheus.NewDesc(
+			"benchmark_gauge", "A const gauge to benchmark Gather.",
+			[]string{"instance"}, prometheus.Labels{"mode": "idle"},
+		)
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1, v)
+	}
+}
+
+// BenchmarkRegistryGatherWrapped measures Registry.Gather of 1000 metrics
+// registered directly, through WrapRegistererWith, and through
+// WrapRegistererWithPrefix around WrapRegistererWith, once for a MetricVec,
+// whose children share one Desc, and once for a collector that creates a new
+// Desc per metric.
+func BenchmarkRegistryGatherWrapped(b *testing.B) {
+	values := make([]string, 1000)
+	for i := range values {
+		values[i] = strconv.Itoa(i)
+	}
+	for _, c := range []struct {
+		name         string
+		newCollector func() prometheus.Collector
+	}{
+		{"vec", func() prometheus.Collector {
+			cv := prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "benchmark_counter_total",
+				Help: "A counter to benchmark Gather.",
+			}, []string{"instance"})
+			for _, v := range values {
+				cv.WithLabelValues(v).Inc()
+			}
+			return cv
+		}},
+		{"fresh_desc", func() prometheus.Collector {
+			return &freshDescCollector{values: values}
+		}},
+	} {
+		for _, wrap := range []struct {
+			name string
+			wrap func(prometheus.Registerer) prometheus.Registerer
+		}{
+			{"none", func(r prometheus.Registerer) prometheus.Registerer { return r }},
+			{"labels", func(r prometheus.Registerer) prometheus.Registerer {
+				return prometheus.WrapRegistererWith(prometheus.Labels{"tenant": "a"}, r)
+			}},
+			{"nested", func(r prometheus.Registerer) prometheus.Registerer {
+				return prometheus.WrapRegistererWithPrefix("app_", prometheus.WrapRegistererWith(prometheus.Labels{"tenant": "a"}, r))
+			}},
+		} {
+			b.Run(fmt.Sprintf("%s/wrap=%s", c.name, wrap.name), func(b *testing.B) {
+				reg := prometheus.NewRegistry()
+				wrap.wrap(reg).MustRegister(c.newCollector())
+
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := reg.Gather(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }
 

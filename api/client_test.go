@@ -42,6 +42,36 @@ func TestClientURL(t *testing.T) {
 		expected string
 	}{
 		{
+			address:  "http://localhost:9090/",
+			expected: "http://localhost:9090",
+		},
+		{
+			address:  "http://localhost:9090/tenant%2F///",
+			expected: "http://localhost:9090/tenant%2F",
+		},
+		{
+			address:  "http://localhost:9090/tenant%2Fone/",
+			endpoint: "/test/:param",
+			args:     map[string]string{"param": "a/b %"},
+			expected: "http://localhost:9090/tenant%2Fone/test/a/b%20%25",
+		},
+		{
+			address:  "http://localhost:9090",
+			endpoint: "/test/:param",
+			args:     map[string]string{"param": "a/b %"},
+			expected: "http://localhost:9090/test/a/b%20%25",
+		},
+		{
+			address:  "http://localhost:9090/tenant%2Fone",
+			endpoint: "/test",
+			expected: "http://localhost:9090/tenant%2Fone/test",
+		},
+		{
+			address:  "http://localhost:9090/tenant%2F",
+			endpoint: "/test",
+			expected: "http://localhost:9090/tenant%2F/test",
+		},
+		{
 			address:  "http://localhost:9090",
 			endpoint: "/test",
 			expected: "http://localhost:9090/test",
@@ -110,14 +140,9 @@ func TestClientURL(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		ep, err := url.Parse(test.address)
+		hclient, err := NewClient(Config{Address: test.address})
 		if err != nil {
 			t.Fatal(err)
-		}
-
-		hclient := &httpClient{
-			endpoint: ep,
-			client:   http.Client{Transport: DefaultRoundTripper},
 		}
 
 		u := hclient.URL(test.endpoint, test.args)
@@ -125,6 +150,33 @@ func TestClientURL(t *testing.T) {
 			t.Errorf("unexpected result: got %s, want %s", u, test.expected)
 			continue
 		}
+	}
+}
+
+func TestClientEscapedPrefixRequest(t *testing.T) {
+	for _, prefix := range []string{"/tenant/one", "/tenant%2Fone", "/tenant%2F"} {
+		t.Run(prefix, func(t *testing.T) {
+			received := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received <- r.RequestURI
+				_, _ = w.Write([]byte("ok"))
+			}))
+			defer server.Close()
+			client, err := NewClient(Config{Address: server.URL + prefix})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequest(http.MethodGet, client.URL("/api/v1/query", nil).String(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := client.Do(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := <-received, prefix+"/api/v1/query"; got != want {
+				t.Errorf("request URI = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

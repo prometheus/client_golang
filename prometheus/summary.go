@@ -67,6 +67,17 @@ var errQuantileLabelNotAllowed = fmt.Errorf(
 	"%q is not allowed as label name in summaries", quantileLabel,
 )
 
+// validateObjectives panics if a quantile in objectives is not within [0, 1].
+// Such a quantile would otherwise make Write panic with an index out of range
+// once the summary is collected.
+func validateObjectives(objectives map[float64]float64) {
+	for q := range objectives {
+		if math.IsNaN(q) || q < 0 || q > 1 {
+			panic(fmt.Errorf("illegal objective quantile %v, must be within [0, 1]", q))
+		}
+	}
+}
+
 // Default values for SummaryOpts.
 const (
 	// DefMaxAge is the default duration for which observations stay
@@ -122,15 +133,15 @@ type SummaryOpts struct {
 
 	// Objectives defines the quantile rank estimates with their respective
 	// absolute error. If Objectives[q] = e, then the value reported for q
-	// will be the φ-quantile value for some φ between q-e and q+e.  The
-	// default value is an empty map, resulting in a summary without
-	// quantiles.
+	// will be the φ-quantile value for some φ between q-e and q+e. Each q
+	// must be within [0, 1]. The default value is an empty map, resulting in
+	// a summary without quantiles.
 	Objectives map[float64]float64
 
 	// MaxAge defines the duration for which an observation stays relevant
 	// for the summary. Only applies to pre-calculated quantiles, does not
-	// apply to _sum and _count. Must be positive. The default value is
-	// DefMaxAge.
+	// apply to _sum and _count. Must be positive and, if Objectives are
+	// set, at least AgeBuckets nanoseconds. The default value is DefMaxAge.
 	MaxAge time.Duration
 
 	// AgeBuckets is the number of buckets used to exclude observations that
@@ -217,6 +228,7 @@ func newSummary(desc *Desc, opts SummaryOpts, labelValues ...string) Summary {
 	if opts.Objectives == nil {
 		opts.Objectives = map[float64]float64{}
 	}
+	validateObjectives(opts.Objectives)
 
 	if opts.MaxAge < 0 {
 		panic(fmt.Errorf("illegal max age MaxAge=%v", opts.MaxAge))
@@ -246,6 +258,15 @@ func newSummary(desc *Desc, opts SummaryOpts, labelValues ...string) Summary {
 		s.init(s) // Init self-collection.
 		s.createdTs = timestamppb.New(opts.now())
 		return s
+	}
+
+	// Each age bucket must last at least one nanosecond. Otherwise, the
+	// stream rotation never advances and Observe or Write loops forever.
+	if opts.MaxAge < time.Duration(opts.AgeBuckets) {
+		panic(fmt.Errorf(
+			"illegal max age MaxAge=%v for AgeBuckets=%d, MaxAge must be at least one nanosecond per age bucket",
+			opts.MaxAge, opts.AgeBuckets,
+		))
 	}
 
 	s := &summary{
@@ -584,6 +605,7 @@ func (v2) NewSummaryVec(opts SummaryVecOpts) *SummaryVec {
 			panic(errQuantileLabelNotAllowed)
 		}
 	}
+	validateObjectives(opts.Objectives)
 	desc := V2.NewDesc(
 		BuildFQName(opts.Namespace, opts.Subsystem, opts.Name),
 		opts.Help,
