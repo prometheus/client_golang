@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -101,6 +102,7 @@ func InstrumentHandlerDuration(obs prometheus.ObserverVec, next http.Handler, op
 
 	// Curry the observer with dynamic labels before checking the remaining labels.
 	code, method := checkLabels(obs.MustCurryWith(hOpts.emptyDynamicLabels()))
+	pool := poolsLabels(obs)
 
 	if code {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -108,7 +110,8 @@ func InstrumentHandlerDuration(obs prometheus.ObserverVec, next http.Handler, op
 			d := newDelegator(w, nil)
 			next.ServeHTTP(d, r)
 
-			l := labels(code, method, r.Method, d.Status(), hOpts.extraMethods...)
+			l := labels(pool, code, method, r.Method, d.Status(), hOpts.extraMethods...)
+			defer putLabels(pool, l)
 			for label, resolve := range hOpts.extraLabelsFromRequest {
 				l[label] = resolve(r)
 			}
@@ -119,7 +122,8 @@ func InstrumentHandlerDuration(obs prometheus.ObserverVec, next http.Handler, op
 	return func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		next.ServeHTTP(w, r)
-		l := labels(code, method, r.Method, 0, hOpts.extraMethods...)
+		l := labels(pool, code, method, r.Method, 0, hOpts.extraMethods...)
+		defer putLabels(pool, l)
 		for label, resolve := range hOpts.extraLabelsFromRequest {
 			l[label] = resolve(r)
 		}
@@ -152,13 +156,15 @@ func InstrumentHandlerCounter(counter *prometheus.CounterVec, next http.Handler,
 
 	// Curry the counter with dynamic labels before checking the remaining labels.
 	code, method := checkLabels(counter.MustCurryWith(hOpts.emptyDynamicLabels()))
+	pool := true
 
 	if code {
 		return func(w http.ResponseWriter, r *http.Request) {
 			d := newDelegator(w, nil)
 			next.ServeHTTP(d, r)
 
-			l := labels(code, method, r.Method, d.Status(), hOpts.extraMethods...)
+			l := labels(pool, code, method, r.Method, d.Status(), hOpts.extraMethods...)
+			defer putLabels(pool, l)
 			for label, resolve := range hOpts.extraLabelsFromRequest {
 				l[label] = resolve(r)
 			}
@@ -169,7 +175,8 @@ func InstrumentHandlerCounter(counter *prometheus.CounterVec, next http.Handler,
 	return func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(w, r)
 
-		l := labels(code, method, r.Method, 0, hOpts.extraMethods...)
+		l := labels(pool, code, method, r.Method, 0, hOpts.extraMethods...)
+		defer putLabels(pool, l)
 		for label, resolve := range hOpts.extraLabelsFromRequest {
 			l[label] = resolve(r)
 		}
@@ -207,11 +214,13 @@ func InstrumentHandlerTimeToWriteHeader(obs prometheus.ObserverVec, next http.Ha
 
 	// Curry the observer with dynamic labels before checking the remaining labels.
 	code, method := checkLabels(obs.MustCurryWith(hOpts.emptyDynamicLabels()))
+	pool := poolsLabels(obs)
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		d := newDelegator(w, func(status int) {
-			l := labels(code, method, r.Method, status, hOpts.extraMethods...)
+			l := labels(pool, code, method, r.Method, status, hOpts.extraMethods...)
+			defer putLabels(pool, l)
 			for label, resolve := range hOpts.extraLabelsFromRequest {
 				l[label] = resolve(r)
 			}
@@ -248,6 +257,7 @@ func InstrumentHandlerRequestSize(obs prometheus.ObserverVec, next http.Handler,
 
 	// Curry the observer with dynamic labels before checking the remaining labels.
 	code, method := checkLabels(obs.MustCurryWith(hOpts.emptyDynamicLabels()))
+	pool := poolsLabels(obs)
 
 	if code {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -255,7 +265,8 @@ func InstrumentHandlerRequestSize(obs prometheus.ObserverVec, next http.Handler,
 			next.ServeHTTP(d, r)
 			size := computeApproximateRequestSize(r)
 
-			l := labels(code, method, r.Method, d.Status(), hOpts.extraMethods...)
+			l := labels(pool, code, method, r.Method, d.Status(), hOpts.extraMethods...)
+			defer putLabels(pool, l)
 			for label, resolve := range hOpts.extraLabelsFromRequest {
 				l[label] = resolve(r)
 			}
@@ -267,7 +278,8 @@ func InstrumentHandlerRequestSize(obs prometheus.ObserverVec, next http.Handler,
 		next.ServeHTTP(w, r)
 		size := computeApproximateRequestSize(r)
 
-		l := labels(code, method, r.Method, 0, hOpts.extraMethods...)
+		l := labels(pool, code, method, r.Method, 0, hOpts.extraMethods...)
+		defer putLabels(pool, l)
 		for label, resolve := range hOpts.extraLabelsFromRequest {
 			l[label] = resolve(r)
 		}
@@ -302,12 +314,14 @@ func InstrumentHandlerResponseSize(obs prometheus.ObserverVec, next http.Handler
 
 	// Curry the observer with dynamic labels before checking the remaining labels.
 	code, method := checkLabels(obs.MustCurryWith(hOpts.emptyDynamicLabels()))
+	pool := poolsLabels(obs)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d := newDelegator(w, nil)
 		next.ServeHTTP(d, r)
 
-		l := labels(code, method, r.Method, d.Status(), hOpts.extraMethods...)
+		l := labels(pool, code, method, r.Method, d.Status(), hOpts.extraMethods...)
+		defer putLabels(pool, l)
 		for label, resolve := range hOpts.extraLabelsFromRequest {
 			l[label] = resolve(r)
 		}
@@ -401,21 +415,44 @@ func isLabelCurried(c prometheus.Collector, label string) bool {
 	return true
 }
 
-func labels(code, method bool, reqMethod string, status int, extraMethods ...string) prometheus.Labels {
-	labels := prometheus.Labels{}
+var labelPool = sync.Pool{
+	New: func() any {
+		return make(prometheus.Labels, 3)
+	},
+}
 
-	if !code && !method {
-		return labels
+// poolsLabels reports whether obs is a client_golang vector that never
+// retains the labels map passed to With.
+func poolsLabels(obs prometheus.ObserverVec) bool {
+	switch obs.(type) {
+	case *prometheus.HistogramVec, *prometheus.SummaryVec:
+		return true
 	}
+	return false
+}
 
+func labels(pool, code, method bool, reqMethod string, status int, extraMethods ...string) prometheus.Labels {
+	var l prometheus.Labels
+	if pool {
+		l = labelPool.Get().(prometheus.Labels)
+	} else {
+		l = make(prometheus.Labels, 3)
+	}
 	if code {
-		labels["code"] = sanitizeCode(status)
+		l["code"] = sanitizeCode(status)
 	}
 	if method {
-		labels["method"] = sanitizeMethod(reqMethod, extraMethods...)
+		l["method"] = sanitizeMethod(reqMethod, extraMethods...)
 	}
+	return l
+}
 
-	return labels
+func putLabels(pool bool, l prometheus.Labels) {
+	if !pool {
+		return
+	}
+	clear(l)
+	labelPool.Put(l)
 }
 
 func computeApproximateRequestSize(r *http.Request) int {
