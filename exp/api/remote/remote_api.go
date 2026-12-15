@@ -572,6 +572,9 @@ func NewWriteHandler(store writeStorage, acceptedMessageTypes MessageTypes, opts
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if o.logger == nil {
+		o.logger = slog.New(nopSlogHandler{})
+	}
 	if !o.middlewaresSet {
 		// Built after the options, so the default middleware logs to the
 		// logger given with WithWriteHandlerLogger.

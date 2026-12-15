@@ -1077,3 +1077,20 @@ func TestNewWriteHandler_DefaultMiddlewareUsesLogger(t *testing.T) {
 		t.Errorf("expected the decode error to be logged, got %q", msgs)
 	}
 }
+
+// TestNewWriteHandler_NilLogger checks that a nil logger does not make the
+// default middleware panic on a bad request.
+func TestNewWriteHandler_NilLogger(t *testing.T) {
+	h := NewWriteHandler(&asyncResponseStore{}, MessageTypes{WriteV2MessageType}, WithWriteHandlerLogger(nil))
+
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("test")))
+	r.Header.Set("Content-Type", ContentTypeHeader(WriteV2MessageType, WriteModeNone))
+	r.Header.Set("Content-Encoding", "gzip")
+	rw := httptest.NewRecorder()
+
+	h.ServeHTTP(rw, r)
+
+	if rw.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected status 415, got %d", rw.Code)
+	}
+}
