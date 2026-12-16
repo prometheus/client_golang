@@ -24,7 +24,7 @@ func LintHelp(mf *dto.MetricFamily) []error {
 	var problems []error
 
 	// Expect all metrics to have help text available.
-	if mf.Help == nil {
+	if mf.GetHelp() == "" {
 		problems = append(problems, errors.New("no help text"))
 	}
 
