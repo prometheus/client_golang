@@ -312,6 +312,39 @@ func BenchmarkSummaryWrite8(b *testing.B) {
 	benchmarkSummaryWrite(8, b)
 }
 
+func BenchmarkSummaryConcurrentObserveWithScrape(b *testing.B) {
+	s := NewSummary(SummaryOpts{
+		Name:       "benchmark_summary",
+		Objectives: map[float64]float64{0.5: 0.05, 0.9: 0.01, 0.99: 0.001},
+	})
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	wg.Go(func() {
+		var m dto.Metric
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				s.Write(&m)
+			}
+		}
+	})
+	b.RunParallel(func(pb *testing.PB) {
+		for i := 0; pb.Next(); i++ {
+			s.Observe(float64(i % 1000))
+		}
+	})
+	close(done)
+	wg.Wait()
+
+	var m dto.Metric
+	s.Write(&m)
+	if m.Summary.GetSampleCount() != uint64(b.N) {
+		b.Fatalf("Unexpected summary: %v", m.Summary)
+	}
+}
+
 func TestSummaryConcurrency(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping test in short mode.")
