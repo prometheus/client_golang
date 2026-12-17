@@ -88,6 +88,16 @@ type CloseIdler interface {
 	CloseIdleConnections()
 }
 
+// StreamClient is an optional interface that a Client may implement to execute
+// an HTTP request and return the raw *http.Response without buffering the
+// entire response body into memory. Callers are responsible for closing
+// resp.Body.
+type StreamClient interface {
+	DoStream(context.Context, *http.Request) (*http.Response, error)
+}
+
+var _ StreamClient = (*httpClient)(nil)
+
 // NewClient returns a new Client.
 //
 // It is safe to use the returned Client from multiple goroutines.
@@ -133,6 +143,13 @@ func (c *httpClient) URL(ep string, args map[string]string) *url.URL {
 
 func (c *httpClient) CloseIdleConnections() {
 	c.client.CloseIdleConnections()
+}
+
+func (c *httpClient) DoStream(ctx context.Context, req *http.Request) (*http.Response, error) {
+	if ctx != nil {
+		req = req.WithContext(ctx)
+	}
+	return c.client.Do(req)
 }
 
 func (c *httpClient) Do(ctx context.Context, req *http.Request) (*http.Response, []byte, error) {
