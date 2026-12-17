@@ -15,10 +15,12 @@ package prometheus
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/prometheus/common/model"
 )
 
@@ -40,7 +42,8 @@ type MetricVec struct {
 
 	curry []curriedLabelValue
 
-	// hashAdd and hashAddByte can be replaced for testing collision handling.
+	// If non-nil, hashAdd and hashAddByte override the default hashing for
+	// testing collision handling.
 	hashAdd     func(h uint64, s string) uint64
 	hashAddByte func(h uint64, b byte) uint64
 }
@@ -95,8 +98,6 @@ func (v2) NewMetricVec(opts MetricVecOpts) *MetricVec {
 			newMetric: opts.NewMetric,
 			ttl:       opts.TTL,
 		},
-		hashAdd:     hashAdd,
-		hashAddByte: hashAddByte,
 	}
 }
 
@@ -319,19 +320,33 @@ func (m *MetricVec) hashLabelValues(vals []string) (uint64, error) {
 	}
 
 	var (
+		val           string
 		h             = hashNew()
 		curry         = m.curry
 		iVals, iCurry int
 	)
 	for i := 0; i < len(m.desc.variableLabels.names); i++ {
 		if iCurry < len(curry) && curry[iCurry].index == i {
-			h = m.hashAdd(h, curry[iCurry].value)
+			val = curry[iCurry].value
 			iCurry++
 		} else {
-			h = m.hashAdd(h, vals[iVals])
+			val = vals[iVals]
 			iVals++
 		}
-		h = m.hashAddByte(h, model.SeparatorByte)
+
+		// FNV is cheaper for the shortest label values.
+		if m.hashAdd != nil {
+			h = m.hashAdd(h, val)
+		} else if len(val) > 8 {
+			h ^= xxhash.Sum64String(val)
+		} else {
+			h = hashAdd(h, val)
+		}
+		if m.hashAddByte != nil {
+			h = m.hashAddByte(h, model.SeparatorByte)
+		} else {
+			h = hashAddByte(h, model.SeparatorByte)
+		}
 	}
 	return h, nil
 }
@@ -352,15 +367,26 @@ func (m *MetricVec) hashLabels(labels Labels) (uint64, error) {
 			if ok {
 				return 0, fmt.Errorf("label name %q is already curried", labelName)
 			}
-			h = m.hashAdd(h, curry[iCurry].value)
+			val = curry[iCurry].value
 			iCurry++
 		} else {
 			if !ok {
 				return 0, fmt.Errorf("label name %q missing in label map", labelName)
 			}
-			h = m.hashAdd(h, val)
 		}
-		h = m.hashAddByte(h, model.SeparatorByte)
+
+		if m.hashAdd != nil {
+			h = m.hashAdd(h, val)
+		} else if len(val) > 8 {
+			h ^= xxhash.Sum64String(val)
+		} else {
+			h = hashAdd(h, val)
+		}
+		if m.hashAddByte != nil {
+			h = m.hashAddByte(h, model.SeparatorByte)
+		} else {
+			h = hashAddByte(h, model.SeparatorByte)
+		}
 	}
 	return h, nil
 }
@@ -383,6 +409,7 @@ type curriedLabelValue struct {
 type metricMap struct {
 	mtx       sync.RWMutex // Protects metrics.
 	metrics   map[uint64][]metricWithLabelValues
+	maxLen    int // Largest len(metrics) since metrics was last allocated.
 	desc      *Desc
 	newMetric func(labelValues ...string) Metric
 	ttl       time.Duration // 0 disables TTL; see MetricVecOpts.TTL.
@@ -445,6 +472,7 @@ func (m *metricMap) cleanupExpired() int {
 			m.metrics[h] = remaining
 		}
 	}
+	m.shrinkIfSparse()
 	return numDeleted
 }
 
@@ -468,9 +496,30 @@ func (m *metricMap) Reset() {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 
-	for h := range m.metrics {
-		delete(m.metrics, h)
+	m.metrics = map[uint64][]metricWithLabelValues{}
+	m.maxLen = 0
+}
+
+// add appends metric to the hash bucket h. The caller must hold m.mtx for
+// writing.
+func (m *metricMap) add(h uint64, metric metricWithLabelValues) {
+	m.metrics[h] = append(m.metrics[h], metric)
+	m.maxLen = max(m.maxLen, len(m.metrics))
+}
+
+// shrinkIfSparse copies the remaining metrics into a new map once fewer than a
+// quarter of the buckets the map once held are left. Go maps keep their memory
+// after deletes, so without this a vector that once held many metrics would
+// hold on to that memory after those metrics are deleted. The caller must hold
+// m.mtx for writing.
+func (m *metricMap) shrinkIfSparse() {
+	if len(m.metrics) >= m.maxLen/4 {
+		return
 	}
+	metrics := make(map[uint64][]metricWithLabelValues, len(m.metrics))
+	maps.Copy(metrics, m.metrics)
+	m.metrics = metrics
+	m.maxLen = len(metrics)
 }
 
 // deleteByHashWithLabelValues removes the metric from the hash bucket h. If
@@ -503,6 +552,7 @@ func (m *metricMap) deleteByHashWithLabelValuesLocked(
 		old[len(old)-1] = metricWithLabelValues{}
 	} else {
 		delete(m.metrics, h)
+		m.shrinkIfSparse()
 	}
 	return true
 }
@@ -536,6 +586,7 @@ func (m *metricMap) deleteByHashWithLabelsLocked(
 		old[len(old)-1] = metricWithLabelValues{}
 	} else {
 		delete(m.metrics, h)
+		m.shrinkIfSparse()
 	}
 	return true
 }
@@ -560,7 +611,7 @@ func (m *metricMap) deleteByLabels(labels Labels, curry []curriedLabelValue) int
 			m.metrics[h] = remaining
 		}
 	}
-
+	m.shrinkIfSparse()
 	return numDeleted
 }
 
@@ -632,7 +683,7 @@ func (m *metricMap) getOrCreateMetricWithLabelValues(
 	}
 	inlinedLVs := inlineLabelValues(lvs, curry)
 	metric = m.newMetric(inlinedLVs...)
-	m.metrics[hash] = append(m.metrics[hash], metricWithLabelValues{values: inlinedLVs, metric: metric})
+	m.add(hash, metricWithLabelValues{values: inlinedLVs, metric: metric})
 	return unwrapTTLMetric(metric)
 }
 
@@ -664,7 +715,7 @@ func (m *metricMap) getOrCreateMetricWithLabels(
 	}
 	lvs := extractLabelValues(m.desc, labels, curry)
 	metric = m.newMetric(lvs...)
-	m.metrics[hash] = append(m.metrics[hash], metricWithLabelValues{values: lvs, metric: metric})
+	m.add(hash, metricWithLabelValues{values: lvs, metric: metric})
 	return unwrapTTLMetric(metric)
 }
 

@@ -15,6 +15,7 @@ package prometheus
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -101,6 +102,9 @@ func NewDesc(fqName, help string, variableLabels []string, constLabels Labels) *
 // For constLabels, the label values are constant. Therefore, they are fully
 // specified in the Desc. See the Collector example for a usage pattern.
 func (v2) NewDesc(fqName, help string, variableLabels ConstrainableLabels, constLabels Labels, opts ...DescOpt) *Desc {
+	if variableLabels == nil {
+		variableLabels = UnconstrainedLabels(nil)
+	}
 	d := &Desc{
 		fqName:         fqName,
 		help:           help,
@@ -205,6 +209,17 @@ func NewInvalidDesc(err error) *Desc {
 // present, later operations may not behave as expected.
 func (d *Desc) Err() error {
 	return d.err
+}
+
+// hasLabelName reports whether the Desc has a variable or a constant label with
+// the given name.
+func (d *Desc) hasLabelName(name string) bool {
+	if d.variableLabels != nil && slices.Contains(d.variableLabels.names, name) {
+		return true
+	}
+	return slices.ContainsFunc(d.constLabelPairs, func(lp *dto.LabelPair) bool {
+		return lp.GetName() == name
+	})
 }
 
 func (d *Desc) String() string {

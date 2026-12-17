@@ -119,8 +119,11 @@ const (
 
 // Error is an error returned by the API.
 type Error struct {
-	Type   ErrorType
-	Msg    string
+	Type ErrorType
+	Msg  string
+	// Detail holds the raw response body when the response could not be
+	// handled as a regular API response, for example when it could not be
+	// decoded as JSON. It is empty otherwise.
 	Detail string
 }
 
@@ -463,6 +466,7 @@ func (rg *RuleGroup) UnmarshalJSON(b []byte) error {
 	rg.Name = v.Name
 	rg.File = v.File
 	rg.Interval = v.Interval
+	rg.Rules = nil
 
 	for _, rule := range v.Rules {
 		ruleType, err := unmarshalRuleType(rule)
@@ -1130,8 +1134,9 @@ func (h *apiClientImpl) Do(ctx context.Context, req *http.Request, into any) (*h
 			_ = gojson.Unmarshal(body, &result)
 		}
 		return resp, result.Warnings, result.Infos, &Error{
-			Type: ErrBadResponse,
-			Msg:  jsonErr.Error(),
+			Type:   ErrBadResponse,
+			Msg:    jsonErr.Error(),
+			Detail: string(body),
 		}
 	}
 

@@ -16,7 +16,9 @@ package prometheus
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -224,6 +226,39 @@ func TestDeletePartialMatchWithCollisions(t *testing.T) {
 	}
 }
 
+// TestDeletePartialMatchReleasesMemory checks that deleting most series from a
+// vector releases the memory that held them. Go maps never shrink on delete,
+// so the vector has to give up the oversized map itself.
+func TestDeletePartialMatchReleasesMemory(t *testing.T) {
+	heapAlloc := func() uint64 {
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+
+	vec := NewCounterVec(CounterOpts{Name: "test", Help: "helpless"}, []string{"group", "id"})
+	before := heapAlloc()
+	const n = 100_000
+	for i := range n {
+		vec.WithLabelValues("expired", strconv.Itoa(i)).Inc()
+	}
+	vec.WithLabelValues("live", "0").Inc()
+	full := heapAlloc()
+
+	if got := vec.DeletePartialMatch(Labels{"group": "expired"}); got != n {
+		t.Fatalf("DeletePartialMatch() = %d, want %d", got, n)
+	}
+	after := heapAlloc()
+	runtime.KeepAlive(vec)
+
+	// The series took up full-before bytes. Allow 1% of that to stay
+	// behind for the surviving series and runtime noise.
+	if retained, limit := int64(after)-int64(before), int64(full-before)/100; retained > limit {
+		t.Errorf("%d bytes still held after deleting %d of %d series, want at most %d", retained, n, n+1, limit)
+	}
+}
+
 func testDeletePartialMatch(t *testing.T, baseVec *GaugeVec) {
 	assertNoMetric := func(t *testing.T) {
 		if n := len(baseVec.metrics); n != 0 {
@@ -402,6 +437,53 @@ func testMetricVec(t *testing.T, vec *GaugeVec) {
 
 	if len(vec.metrics) > 0 {
 		t.Fatalf("reset failed")
+	}
+}
+
+func TestMetricVecHashing(t *testing.T) {
+	for _, value := range []string{"", "short", strings.Repeat("a", 8), strings.Repeat("a", 9), strings.Repeat("a", 16), strings.Repeat("a", 17), strings.Repeat("a", 256), strings.Repeat("a", 257), strings.Repeat("日", 100)} {
+		t.Run(fmt.Sprintf("bytes=%d", len(value)), func(t *testing.T) {
+			for _, override := range []string{"none", "string", "byte", "both"} {
+				t.Run(override, func(t *testing.T) {
+					vec := NewGaugeVec(GaugeOpts{Name: "test", Help: "helpless"}, []string{"first", "middle", "last"})
+					if override == "string" || override == "both" {
+						vec.hashAdd = func(_ uint64, _ string) uint64 { return 1 }
+					}
+					if override == "byte" || override == "both" {
+						vec.hashAddByte = func(_ uint64, _ byte) uint64 { return 1 }
+					}
+					values := []string{value, "short", value + "suffix"}
+					labels := Labels{"first": values[0], "middle": values[1], "last": values[2]}
+					want := vec.WithLabelValues(values...)
+					if override != "none" {
+						vec.WithLabelValues(value+"other", values[1], values[2])
+						if len(vec.metrics) != 1 {
+							t.Fatal("hash override did not force a collision")
+						}
+						vec.DeleteLabelValues(value+"other", values[1], values[2])
+					}
+					if got := vec.With(labels); got != want {
+						t.Fatal("map and slice lookups returned different metrics")
+					}
+					curried := vec.MustCurryWith(Labels{"last": values[2]}).MustCurryWith(Labels{"middle": values[1]})
+					if got := curried.WithLabelValues(values[0]); got != want {
+						t.Fatal("curried slice lookup returned a different metric")
+					}
+					if got := curried.With(Labels{"first": values[0]}); got != want {
+						t.Fatal("curried map lookup returned a different metric")
+					}
+					if !curried.Delete(Labels{"first": values[0]}) {
+						t.Fatal("curried map deletion failed")
+					}
+					if got := vec.With(labels); got == want {
+						t.Fatal("lookup returned the deleted metric")
+					}
+					if !curried.DeleteLabelValues(values[0]) || collectCount(vec) != 0 {
+						t.Fatal("curried slice deletion failed")
+					}
+				})
+			}
+		})
 	}
 }
 
