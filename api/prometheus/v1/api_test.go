@@ -2522,6 +2522,17 @@ func TestAPIClientDoStream(t *testing.T) {
 			},
 		},
 		{
+			name: "200 non-JSON HTML response preserves detail",
+			code: http.StatusOK,
+			body: "<html><body>Please log in</body></html>",
+			into: func() any { return &gojson.RawMessage{} },
+			expectedErr: &Error{
+				Type:   ErrBadResponse,
+				Msg:    "invalid character '<' looking for beginning of value",
+				Detail: "<html><body>Please log in</body></html>",
+			},
+		},
+		{
 			name: "422 api error",
 			code: http.StatusUnprocessableEntity,
 			body: `{"status":"error","errorType":"bad_data","error":"failed","warnings":["w"]}`,

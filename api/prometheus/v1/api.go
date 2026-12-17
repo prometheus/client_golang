@@ -16,6 +16,7 @@
 package v1
 
 import (
+	"bufio"
 	"context"
 	gojson "encoding/json"
 	"errors"
@@ -1189,7 +1190,44 @@ func (h *apiClientImpl) doStream(ctx context.Context, sc api.StreamClient, req *
 	}
 
 	bodyReader := &errTrackingReader{r: resp.Body}
-	dec := gojson.NewDecoder(bodyReader)
+	br := bufio.NewReader(bodyReader)
+	var leadingWS []byte
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			break
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			leadingWS = append(leadingWS, b)
+			continue
+		}
+		_ = br.UnreadByte()
+		if b != '{' && b != 'n' {
+			// A reverse proxy or auth gateway may answer with a 2xx status and a
+			// non-JSON body (e.g. an HTML login page); capture it for Error.Detail.
+			rest, readErr := io.ReadAll(br)
+			if canceled.Load() || ((readErr != nil || bodyReader.err != nil) && effectiveCtx != nil && effectiveCtx.Err() != nil) {
+				return resp, nil, nil, effectiveCtx.Err()
+			}
+			if bodyReader.err != nil {
+				return resp, nil, nil, bodyReader.err
+			}
+			if readErr != nil {
+				return resp, nil, nil, readErr
+			}
+			body := append(leadingWS, rest...)
+			result := apiResponse{Data: into}
+			if jsonErr := gojson.Unmarshal(body, &result); jsonErr != nil {
+				return resp, result.Warnings, result.Infos, &Error{
+					Type:   ErrBadResponse,
+					Msg:    jsonErr.Error(),
+					Detail: string(body),
+				}
+			}
+		}
+		break
+	}
+	dec := gojson.NewDecoder(br)
 
 	dataTarget := into
 	var dataCapture *unmarshalerCapture
