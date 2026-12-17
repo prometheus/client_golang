@@ -474,7 +474,9 @@ type ruleGroupInternal RuleGroup
 func (rg *RuleGroup) UnmarshalJSON(b []byte) error {
 	// All fields except Rules decode directly into rg. Rules is shadowed by
 	// the outer field and decoded below, since each rule's Go type depends
-	// on its "type" field.
+	// on its "type" field. rg is reset first, so decoding into a reused
+	// group gives the same result as decoding into a fresh one.
+	*rg = RuleGroup{}
 	v := struct {
 		*ruleGroupInternal
 		Rules []gojson.RawMessage `json:"rules"`
@@ -483,8 +485,6 @@ func (rg *RuleGroup) UnmarshalJSON(b []byte) error {
 	if err := gojson.Unmarshal(b, &v); err != nil {
 		return err
 	}
-
-	rg.Rules = nil
 
 	for _, rule := range v.Rules {
 		ruleType, err := unmarshalRuleType(rule)
