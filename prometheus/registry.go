@@ -609,16 +609,19 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 		close(uncheckedMetricChan)
 	}()
 
-	// Drain checkedMetricChan and uncheckedMetricChan in case of premature return.
+	// Drain both channels together in case of premature return. Collectors on
+	// either channel must be able to finish before the channels can be closed.
 	defer func() {
-		if checkedMetricChan != nil {
-			for range checkedMetricChan {
-				continue
-			}
-		}
-		if uncheckedMetricChan != nil {
-			for range uncheckedMetricChan {
-				continue
+		for checkedMetricChan != nil || uncheckedMetricChan != nil {
+			select {
+			case _, ok := <-checkedMetricChan:
+				if !ok {
+					checkedMetricChan = nil
+				}
+			case _, ok := <-uncheckedMetricChan:
+				if !ok {
+					uncheckedMetricChan = nil
+				}
 			}
 		}
 	}()

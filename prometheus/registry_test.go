@@ -1513,13 +1513,125 @@ func ExampleRegistry_grouping() {
 }
 
 type customCollector struct {
+	desc        *prometheus.Desc
 	collectFunc func(ch chan<- prometheus.Metric)
 }
 
-func (co *customCollector) Describe(_ chan<- *prometheus.Desc) {}
+func (co *customCollector) Describe(ch chan<- *prometheus.Desc) {
+	if co.desc != nil {
+		ch <- co.desc
+	}
+}
 
 func (co *customCollector) Collect(ch chan<- prometheus.Metric) {
 	co.collectFunc(ch)
+}
+
+type panicWriteMetric struct {
+	prometheus.Metric
+	entered chan<- struct{}
+}
+
+func (m panicWriteMetric) Write(*dto.Metric) error {
+	close(m.entered)
+	panic("metric write panic")
+}
+
+func TestGatherDrainsAfterWritePanic(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		checked   bool
+		unchecked bool
+		panicSide string
+	}{
+		{"checked", true, false, "checked"},
+		{"unchecked", false, true, "unchecked"},
+		{"mixed_checked_panic", true, true, "checked"},
+		{"mixed_unchecked_panic", true, true, "unchecked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			panicking, emit := false, true
+			entered := make(chan struct{})
+			done := make(chan struct{}, 2)
+			owners := 0
+			for _, side := range []string{"checked", "unchecked"} {
+				if side == "checked" && !tc.checked || side == "unchecked" && !tc.unchecked {
+					continue
+				}
+				owners++
+				desc := prometheus.NewDesc("panic_write_"+side, "help", []string{"id"}, nil)
+				c := &customCollector{collectFunc: func(ch chan<- prometheus.Metric) {
+					defer func() { done <- struct{}{} }()
+					if !emit {
+						return
+					}
+					m := prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1, "first")
+					if panicking {
+						if side == tc.panicSide {
+							ch <- panicWriteMetric{m, entered}
+						}
+						// Keep both channels busy beyond their 1,000-metric buffers.
+						for i := range 2001 {
+							ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1, strconv.Itoa(i))
+						}
+						return
+					}
+					ch <- m
+				}}
+				if side == "checked" {
+					c.desc = desc
+				}
+				reg.MustRegister(c)
+			}
+			checkGather := func(want int) {
+				t.Helper()
+				mfs, err := reg.Gather()
+				if err != nil || len(mfs) != want {
+					t.Fatalf("expected %d metric families, got %v, %v", want, mfs, err)
+				}
+				for _, mf := range mfs {
+					if len(mf.Metric) != 1 || mf.Metric[0].GetGauge().GetValue() != 1 {
+						t.Fatalf("unexpected metrics: %v", mf)
+					}
+				}
+				for range owners {
+					<-done
+				}
+			}
+			checkGather(owners)
+			panicking = true
+			returned := make(chan any, 1)
+			go func() {
+				defer func() { returned <- recover() }()
+				_, _ = reg.Gather()
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Gather did not reach Metric.Write")
+			}
+			select {
+			case got := <-returned:
+				if got != "metric write panic" {
+					t.Fatalf("expected Write panic, got %v", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Gather did not propagate the Write panic")
+			}
+			for range owners {
+				select {
+				case <-done:
+				default:
+					t.Fatal("Gather returned before draining the collector")
+				}
+			}
+			panicking = false
+			checkGather(owners)
+			emit = false
+			checkGather(0)
+		})
+	}
 }
 
 // TestCollectorOnMetricPanic ensures that if a collector panics while collecting a metric,
