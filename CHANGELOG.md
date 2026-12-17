@@ -9,6 +9,7 @@
 * [BUGFIX] promlint: `New` now accepts quoted UTF-8 metric and label names in the text input instead of failing with an invalid name error. #2260
 * [BUGFIX] prometheus: `NewSummary` and `SummaryVec` now panic when a summary with `Objectives` has a `MaxAge` shorter than `AgeBuckets` nanoseconds, instead of hanging forever in the first `Observe` or `Write`. #2274
 * [BUGFIX] promlint: The duplicate metric check now also reports metrics whose labels are equal but listed in a different order, or differ only by labels with an empty value. #2233
+* [BUGFIX] prometheus: Vectors now release the map memory of deleted metrics. Before, a vector kept memory for every series it had ever held after `DeletePartialMatch`, `Delete`, `DeleteLabelValues` or TTL cleanup removed them. #2295
 
 ## 1.24.1 / 2026-07-23
 
