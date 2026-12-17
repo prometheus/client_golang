@@ -39,8 +39,6 @@ func GatherAndLint(g prometheus.Gatherer, metricNames ...string) ([]promlint.Pro
 	if err != nil {
 		return nil, fmt.Errorf("gathering metrics failed: %w", err)
 	}
-	if metricNames != nil {
-		got = filterMetrics(got, metricNames)
-	}
+	got = filterMetrics(got, metricNames)
 	return promlint.NewWithMetricFamilies(got).Lint()
 }

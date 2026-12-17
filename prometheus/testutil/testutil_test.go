@@ -325,6 +325,15 @@ func TestMetricNotFound(t *testing.T) {
 	if err.Error() != expectedError {
 		t.Errorf("Expected\n%#+v\nGot:\n%#+v", expectedError, err.Error())
 	}
+
+	// An empty, non-nil list of names must compare all metrics instead of none.
+	err = CollectAndCompare(c, strings.NewReader(metadata+expected), []string{}...)
+	if err == nil {
+		t.Fatal("Expected error with an empty list of metric names, got no error.")
+	}
+	if err.Error() != expectedError {
+		t.Errorf("Expected\n%#+v\nGot:\n%#+v", expectedError, err.Error())
+	}
 }
 
 func TestScrapeAndCompare(t *testing.T) {
@@ -432,6 +441,10 @@ func TestCollectAndCount(t *testing.T) {
 	if got, want := CollectAndCount(c, "some_other_total"), 0; got != want {
 		t.Errorf("unexpected metric count, got %d, want %d", got, want)
 	}
+	// An empty, non-nil list of names provides no names, so all metrics count.
+	if got, want := CollectAndCount(c, []string{}...), 2; got != want {
+		t.Errorf("unexpected metric count, got %d, want %d", got, want)
+	}
 }
 
 func TestCollectAndFormat(t *testing.T) {
@@ -521,6 +534,7 @@ other_total 1.0
 		{"OpenMetrics", reg, expfmt.TypeOpenMetrics, []string{"foo_bar"}, openMetrics + "# EOF\n"},
 		{"OpenMetricsMultipleFamilies", reg, expfmt.TypeOpenMetrics, []string{"foo_bar", "other_total"}, openMetrics + otherOpenMetrics + "# EOF\n"},
 		{"OpenMetricsNoNames", reg, expfmt.TypeOpenMetrics, nil, openMetrics + otherOpenMetrics + "# EOF\n"},
+		{"OpenMetricsEmptyNames", reg, expfmt.TypeOpenMetrics, []string{}, openMetrics + otherOpenMetrics + "# EOF\n"},
 		{"TextNoMatch", reg, expfmt.TypeTextPlain, []string{"missing"}, ""},
 		{"OpenMetricsNoMatch", reg, expfmt.TypeOpenMetrics, []string{"missing"}, "# EOF\n"},
 		{"TextEmptyRegistry", prometheus.NewPedanticRegistry(), expfmt.TypeTextPlain, []string{"foo_bar"}, ""},
