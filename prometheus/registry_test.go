@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -998,6 +999,253 @@ func TestRegistryUnregisterConcurrentInvariants(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// reentrantCollector is a Collector that calls back into the registry it is
+// registered with from within Describe and Collect. The callback runs at most
+// once, and only after the collector has been armed, so that it does not run
+// while the collector is being registered. A Describe or Collect call that
+// re-enters the collector while the callback is still running, for example
+// through Unregister or Gather, returns right away.
+type reentrantCollector struct {
+	desc     *prometheus.Desc
+	armed    bool
+	entered  atomic.Bool
+	callback func()
+}
+
+func (c *reentrantCollector) Describe(ch chan<- *prometheus.Desc) {
+	c.reenter()
+	ch <- c.desc
+}
+
+func (c *reentrantCollector) Collect(ch chan<- prometheus.Metric) {
+	c.reenter()
+	ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, 1)
+}
+
+func (c *reentrantCollector) reenter() {
+	if c.armed && c.entered.CompareAndSwap(false, true) {
+		c.callback()
+	}
+}
+
+// TestRegistryReentrantCallbacks verifies that a collector may call Register,
+// MustRegister, or Unregister on the registry it is registered with from
+// within its Describe or Collect method without deadlocking. The registry is
+// exercised both directly and as a grouped collector registered in another
+// registry.
+func TestRegistryReentrantCallbacks(t *testing.T) {
+	// The callbacks below finish in well under a millisecond, so hitting the
+	// timeout means the registry lock is held across a collector callback.
+	const timeout = 10 * time.Second
+
+	for _, tc := range []struct {
+		name string
+		// reenter calls back into the registry from within Describe or Collect.
+		reenter func(reg *prometheus.Registry, c prometheus.Collector) error
+		// wantGathered is the number of metric families expected to be gathered
+		// once the callback has run.
+		wantGathered int
+	}{
+		{
+			name: "Register",
+			reenter: func(reg *prometheus.Registry, _ prometheus.Collector) error {
+				return reg.Register(prometheus.NewGauge(prometheus.GaugeOpts{Name: "lazy", Help: "Lazily registered."}))
+			},
+			wantGathered: 2,
+		},
+		{
+			name: "MustRegister",
+			reenter: func(reg *prometheus.Registry, _ prometheus.Collector) error {
+				reg.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: "lazy", Help: "Lazily registered."}))
+				return nil
+			},
+			wantGathered: 2,
+		},
+		{
+			name: "Unregister",
+			reenter: func(reg *prometheus.Registry, c prometheus.Collector) error {
+				if !reg.Unregister(c) {
+					return errors.New("Unregister returned false, want true")
+				}
+				return nil
+			},
+			wantGathered: 0,
+		},
+	} {
+		for _, method := range []string{"Describe", "Collect"} {
+			for _, grouped := range []bool{false, true} {
+				name := method + "/" + tc.name
+				if grouped {
+					name += "/grouped"
+				}
+				t.Run(name, func(t *testing.T) {
+					reg := prometheus.NewRegistry()
+					var (
+						c          *reentrantCollector
+						reenterErr error
+					)
+					c = &reentrantCollector{
+						desc:     prometheus.NewDesc("reentrant", "A collector calling back into its registry.", nil, nil),
+						callback: func() { reenterErr = tc.reenter(reg, c) },
+					}
+					reg.MustRegister(c)
+					gather := reg.Gather
+					var outer *prometheus.Registry
+					if grouped {
+						outer = prometheus.NewRegistry()
+						outer.MustRegister(reg)
+						gather = outer.Gather
+					}
+					c.armed = true
+
+					// describeOrCollect describes or collects from reg, directly or
+					// via outer, and returns the number of descriptors, metrics, or
+					// metric families received.
+					describeOrCollect := func() (int, error) {
+						switch {
+						case method == "Describe" && grouped:
+							ch := make(chan *prometheus.Desc, 8)
+							outer.Describe(ch)
+							return len(ch), nil
+						case method == "Describe":
+							ch := make(chan *prometheus.Desc, 8)
+							reg.Describe(ch)
+							return len(ch), nil
+						case grouped:
+							mfs, err := outer.Gather()
+							return len(mfs), err
+						default:
+							ch := make(chan prometheus.Metric, 8)
+							reg.Collect(ch)
+							return len(ch), nil
+						}
+					}
+
+					var (
+						got  int
+						err  error
+						done = make(chan struct{})
+					)
+					go func() {
+						defer close(done)
+						got, err = describeOrCollect()
+					}()
+					select {
+					case <-done:
+					case <-time.After(timeout):
+						t.Fatalf("%s deadlocked with a collector calling %s on its own registry", method, tc.name)
+					}
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					if reenterErr != nil {
+						t.Fatalf("callback failed: %v", reenterErr)
+					}
+					// The collectors are snapshotted before the callbacks run, so the
+					// first round only yields the reentrant collector itself.
+					if want := 1; got != want {
+						t.Errorf("first round yielded %d descriptors, metrics, or metric families, want %d", got, want)
+					}
+
+					mfs, err := gather()
+					if err != nil {
+						t.Fatalf("unexpected error after %s: %v", tc.name, err)
+					}
+					if len(mfs) != tc.wantGathered {
+						t.Errorf("gathered %d metric families after %s, want %d", len(mfs), tc.name, tc.wantGathered)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestRegistryCallbackWithConcurrentRegister verifies that a collector calling
+// Gather or CleanupExpired on the registry it is registered with from within
+// its Describe or Collect method does not deadlock with a Register call from
+// another goroutine. If a Registry holds its lock for reading across a
+// collector callback, the pending Register call blocks the nested read lock.
+func TestRegistryCallbackWithConcurrentRegister(t *testing.T) {
+	// Each round takes well under a millisecond, so hitting the timeout means
+	// the registry lock is held across a collector callback.
+	const timeout = 10 * time.Second
+
+	for _, method := range []string{"Describe", "Collect"} {
+		for _, tc := range []struct {
+			name string
+			// read acquires the registry lock for reading.
+			read func(reg *prometheus.Registry)
+		}{
+			{"Gather", func(reg *prometheus.Registry) { _, _ = reg.Gather() }},
+			{"CleanupExpired", func(reg *prometheus.Registry) { reg.CleanupExpired() }},
+		} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				reg := prometheus.NewRegistry()
+				start := make(chan struct{})
+				stop := make(chan struct{})
+				registered := make(chan struct{})
+				var registrations atomic.Int64
+
+				c := &reentrantCollector{
+					desc: prometheus.NewDesc("reentrant", "A collector calling back into its registry.", nil, nil),
+					callback: func() {
+						close(start)
+						// Keep reading until the other goroutine has completed a
+						// registration. That never happens if the registry lock is
+						// held for reading across this callback, because the
+						// pending Register call then blocks the nested read lock.
+						for registrations.Load() == 0 {
+							tc.read(reg)
+						}
+					},
+				}
+				reg.MustRegister(c)
+				c.armed = true
+
+				// Keep registering and unregistering a collector until the
+				// callback has returned.
+				go func() {
+					defer close(registered)
+					<-start
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						extra := prometheus.NewGauge(prometheus.GaugeOpts{Name: "concurrent", Help: "Concurrently registered."})
+						reg.MustRegister(extra)
+						registrations.Add(1)
+						reg.Unregister(extra)
+					}
+				}()
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					if method == "Describe" {
+						reg.Describe(make(chan *prometheus.Desc, 1))
+					} else {
+						reg.Collect(make(chan prometheus.Metric, 1))
+					}
+				}()
+
+				select {
+				case <-done:
+				case <-time.After(timeout):
+					t.Fatalf("%s deadlocked with a collector calling %s while another goroutine registers", method, tc.name)
+				}
+				close(stop)
+				select {
+				case <-registered:
+				case <-time.After(timeout):
+					t.Fatalf("concurrent registration did not finish after %s", method)
+				}
+			})
+		}
 	}
 }
 
