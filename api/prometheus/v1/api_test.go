@@ -132,6 +132,13 @@ func TestAPIs(t *testing.T) {
 		client: tc,
 	}
 
+	doAlerts := func() func() (any, Warnings, Infos, error) {
+		return func() (any, Warnings, Infos, error) {
+			v, err := promAPI.Alerts(context.Background())
+			return v, nil, nil, err
+		}
+	}
+
 	doAlertManagers := func() func() (any, Warnings, Infos, error) {
 		return func() (any, Warnings, Infos, error) {
 			v, err := promAPI.AlertManagers(context.Background())
@@ -809,6 +816,93 @@ func TestAPIs(t *testing.T) {
 		},
 
 		{
+			do:        doAlerts(),
+			reqMethod: "GET",
+			reqPath:   "/api/v1/alerts",
+			inRes: map[string]any{
+				"alerts": []map[string]any{
+					{
+						"activeAt": testTime.UTC().Format(time.RFC3339Nano),
+						"annotations": map[string]any{
+							"summary": "High request latency",
+						},
+						"labels": map[string]any{
+							"alertname": "HighRequestLatency",
+							"severity":  "page",
+						},
+						"state": "firing",
+						"value": "1e+00",
+					},
+				},
+			},
+			res: AlertsResult{
+				Alerts: []Alert{
+					{
+						ActiveAt: testTime.UTC(),
+						Annotations: model.LabelSet{
+							"summary": "High request latency",
+						},
+						Labels: model.LabelSet{
+							"alertname": "HighRequestLatency",
+							"severity":  "page",
+						},
+						State: AlertStateFiring,
+						Value: "1e+00",
+					},
+				},
+			},
+		},
+
+		// This has the newer API element keepFiringSince.
+		{
+			do:        doAlerts(),
+			reqMethod: "GET",
+			reqPath:   "/api/v1/alerts",
+			inRes: map[string]any{
+				"alerts": []map[string]any{
+					{
+						"activeAt": testTime.UTC().Format(time.RFC3339Nano),
+						"annotations": map[string]any{
+							"summary": "High request latency",
+						},
+						"labels": map[string]any{
+							"alertname": "HighRequestLatency",
+							"severity":  "page",
+						},
+						"state":           "firing",
+						"value":           "1e+00",
+						"keepFiringSince": "2020-05-18T15:52:50Z",
+					},
+				},
+			},
+			res: AlertsResult{
+				Alerts: []Alert{
+					{
+						ActiveAt: testTime.UTC(),
+						Annotations: model.LabelSet{
+							"summary": "High request latency",
+						},
+						Labels: model.LabelSet{
+							"alertname": "HighRequestLatency",
+							"severity":  "page",
+						},
+						State:           AlertStateFiring,
+						Value:           "1e+00",
+						KeepFiringSince: time.Date(2020, 5, 18, 15, 52, 50, 0, time.UTC),
+					},
+				},
+			},
+		},
+
+		{
+			do:        doAlerts(),
+			reqMethod: "GET",
+			reqPath:   "/api/v1/alerts",
+			inErr:     errors.New("some error"),
+			err:       errors.New("some error"),
+		},
+
+		{
 			do:        doRules(nil),
 			reqMethod: "GET",
 			reqPath:   "/api/v1/rules",
@@ -925,15 +1019,17 @@ func TestAPIs(t *testing.T) {
 											"alertname": "HighRequestLatency",
 											"severity":  "page",
 										},
-										"state": "firing",
-										"value": "1e+00",
+										"state":           "firing",
+										"value":           "1e+00",
+										"keepFiringSince": "2020-05-18T15:52:50Z",
 									},
 								},
 								"annotations": map[string]any{
 									"summary": "High request latency",
 								},
-								"duration": 600,
-								"health":   "ok",
+								"duration":      600,
+								"keepFiringFor": 300,
+								"health":        "ok",
 								"labels": map[string]any{
 									"severity": "page",
 								},
@@ -953,6 +1049,9 @@ func TestAPIs(t *testing.T) {
 								"lastEvaluation": "2020-05-18T15:52:53.4503113Z",
 							},
 						},
+						"limit":          10,
+						"evaluationTime": 0.8,
+						"lastEvaluation": "2020-05-18T15:52:53.4503113Z",
 					},
 				},
 			},
@@ -974,8 +1073,9 @@ func TestAPIs(t *testing.T) {
 											"alertname": "HighRequestLatency",
 											"severity":  "page",
 										},
-										State: AlertStateFiring,
-										Value: "1e+00",
+										State:           AlertStateFiring,
+										Value:           "1e+00",
+										KeepFiringSince: time.Date(2020, 5, 18, 15, 52, 50, 0, time.UTC),
 									},
 								},
 								Annotations: model.LabelSet{
@@ -985,6 +1085,7 @@ func TestAPIs(t *testing.T) {
 									"severity": "page",
 								},
 								Duration:       600,
+								KeepFiringFor:  300,
 								Health:         RuleHealthGood,
 								Name:           "HighRequestLatency",
 								Query:          "job:request_latency_seconds:mean5m{job=\"myjob\"} > 0.5",
@@ -1002,6 +1103,9 @@ func TestAPIs(t *testing.T) {
 								LastEvaluation: time.Date(2020, 5, 18, 15, 52, 53, 450311300, time.UTC),
 							},
 						},
+						Limit:          10,
+						EvaluationTime: 0.8,
+						LastEvaluation: time.Date(2020, 5, 18, 15, 52, 53, 450311300, time.UTC),
 					},
 				},
 			},
@@ -1139,6 +1243,93 @@ func TestAPIs(t *testing.T) {
 							"job":              "node",
 						},
 					},
+				},
+			},
+		},
+
+		// This has the newer API elements like scrapeInterval, droppedTargetCounts, etc.
+		{
+			do:        doTargets(),
+			reqMethod: "GET",
+			reqPath:   "/api/v1/targets",
+			inRes: map[string]any{
+				"activeTargets": []map[string]any{
+					{
+						"discoveredLabels": map[string]string{
+							"__address__":      "127.0.0.1:9090",
+							"__metrics_path__": "/metrics",
+							"__scheme__":       "http",
+							"job":              "prometheus",
+						},
+						"labels": map[string]string{
+							"instance": "127.0.0.1:9090",
+							"job":      "prometheus",
+						},
+						"scrapePool":         "prometheus",
+						"scrapeUrl":          "http://127.0.0.1:9090",
+						"globalUrl":          "http://127.0.0.1:9090",
+						"lastError":          "error while scraping target",
+						"lastScrape":         testTime.UTC().Format(time.RFC3339Nano),
+						"lastScrapeDuration": 0.001146115,
+						"health":             "up",
+						"scrapeInterval":     "15s",
+						"scrapeTimeout":      "10s",
+					},
+				},
+				"droppedTargets": []map[string]any{
+					{
+						"discoveredLabels": map[string]string{
+							"__address__":      "127.0.0.1:9100",
+							"__metrics_path__": "/metrics",
+							"__scheme__":       "http",
+							"job":              "node",
+						},
+						"scrapePool": "node",
+					},
+				},
+				"droppedTargetCounts": map[string]int{
+					"node":       1,
+					"prometheus": 0,
+				},
+			},
+			res: TargetsResult{
+				Active: []ActiveTarget{
+					{
+						DiscoveredLabels: map[string]string{
+							"__address__":      "127.0.0.1:9090",
+							"__metrics_path__": "/metrics",
+							"__scheme__":       "http",
+							"job":              "prometheus",
+						},
+						Labels: model.LabelSet{
+							"instance": "127.0.0.1:9090",
+							"job":      "prometheus",
+						},
+						ScrapePool:         "prometheus",
+						ScrapeURL:          "http://127.0.0.1:9090",
+						GlobalURL:          "http://127.0.0.1:9090",
+						LastError:          "error while scraping target",
+						LastScrape:         testTime.UTC(),
+						LastScrapeDuration: 0.001146115,
+						Health:             HealthGood,
+						ScrapeInterval:     "15s",
+						ScrapeTimeout:      "10s",
+					},
+				},
+				Dropped: []DroppedTarget{
+					{
+						DiscoveredLabels: map[string]string{
+							"__address__":      "127.0.0.1:9100",
+							"__metrics_path__": "/metrics",
+							"__scheme__":       "http",
+							"job":              "node",
+						},
+						ScrapePool: "node",
+					},
+				},
+				DroppedTargetCounts: map[string]int{
+					"node":       1,
+					"prometheus": 0,
 				},
 			},
 		},
@@ -2318,7 +2509,7 @@ func TestDoGetFallback(t *testing.T) {
 }
 
 func TestRulesResultReuse(t *testing.T) {
-	const first = `{"groups":[{"name":"old","rules":[{"type":"recording","name":"old_rate"}]}]}`
+	const first = `{"groups":[{"name":"old","file":"/old.yaml","limit":10,"evaluationTime":0.5,"lastEvaluation":"2020-05-18T15:52:53Z","rules":[{"type":"recording","name":"old_rate"}]}]}`
 	for _, next := range []string{
 		`{"groups":[{"name":"new","rules":[{"type":"alerting","name":"Down"}]}]}`,
 		`{"groups":[{"name":"new","rules":[]}]}`,
@@ -2334,7 +2525,7 @@ func TestRulesResultReuse(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(reused, fresh) {
-			t.Errorf("decoding %s retained rules from the previous response: got %+v, want %+v", next, reused, fresh)
+			t.Errorf("decoding %s retained data from the previous response: got %+v, want %+v", next, reused, fresh)
 		}
 	}
 }
