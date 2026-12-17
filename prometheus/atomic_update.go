@@ -15,35 +15,27 @@ package prometheus
 
 import (
 	"math"
-	"runtime"
 	"sync/atomic"
 )
 
+// casContentionThreshold is the number of consecutive failed CAS attempts
+// after which a contended float update yields the processor via
+// runtime.Gosched instead of spinning.
+const casContentionThreshold = 32
+
 // atomicAddFloat adds the provided float atomically to another float
 // represented by the bit pattern the bits pointer is pointing to.
-// It uses a minimal backoff strategy to handle extreme contention without
-// regressing uncontended cases.
+//
+// It must stay cheap enough to be inlined into hot paths such as
+// histogramCounts.observe, so it deliberately contains no calls: callers
+// that need backoff under sustained contention implement the retry loop
+// themselves (see counter.Add and gauge.Add).
 func atomicAddFloat(bits *uint64, v float64) {
-	const (
-		spinAttempts = 32 // Number of pure spin attempts before backoff
-	)
-	attempts := 0
-
 	for {
 		loadedBits := atomic.LoadUint64(bits)
 		newBits := math.Float64bits(math.Float64frombits(loadedBits) + v)
 		if atomic.CompareAndSwapUint64(bits, loadedBits, newBits) {
 			return
 		}
-
-		attempts++
-		if attempts < spinAttempts {
-			// Pure spin for uncontended and lightly contended cases
-			continue
-		}
-
-		// After many consecutive failures, use minimal backoff to
-		// reduce CPU usage under extreme contention.
-		runtime.Gosched()
 	}
 }
