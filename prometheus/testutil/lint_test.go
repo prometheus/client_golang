@@ -14,9 +14,11 @@
 package testutil
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 )
 
 func TestCollectAndLintGood(t *testing.T) {
@@ -67,5 +69,19 @@ func TestCollectAndLintBad(t *testing.T) {
 		// least the five problems that the linter could recognize at
 		// the time of writing this test are flagged.
 		t.Error("Not enough lint problems found.")
+	}
+}
+
+func TestCollectAndLintNoHelp(t *testing.T) {
+	cnt := prometheus.NewCounter(prometheus.CounterOpts{Name: "no_help_total"})
+	cnt.Inc()
+
+	problems, err := CollectAndLint(cnt)
+	if err != nil {
+		t.Fatal("Unexpected error:", err)
+	}
+	want := []promlint.Problem{{Metric: "no_help_total", Text: "no help text"}}
+	if !reflect.DeepEqual(want, problems) {
+		t.Fatalf("unexpected problems:\n- want: %v\n-  got: %v", want, problems)
 	}
 }
