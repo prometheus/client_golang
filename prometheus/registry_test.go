@@ -1927,6 +1927,35 @@ func BenchmarkRegistryGather(b *testing.B) {
 	}
 }
 
+// BenchmarkRegistryGatherSorting measures Registry.Gather of one GaugeVec
+// with and without RegistryOpts.DisableMetricSorting.
+func BenchmarkRegistryGatherSorting(b *testing.B) {
+	for _, n := range []int{1000, 10000, 100000} {
+		for _, sorted := range []bool{true, false} {
+			b.Run(fmt.Sprintf("metrics=%d/sorted=%t", n, sorted), func(b *testing.B) {
+				gv := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+					Name: "benchmark_gauge",
+					Help: "A gauge to benchmark Gather.",
+				}, []string{"pod", "namespace"})
+				for i := range n {
+					gv.WithLabelValues(strconv.Itoa(i), strconv.Itoa(i%100)).Set(1)
+				}
+				reg := prometheus.NewRegistryWithOptions(prometheus.RegistryOpts{
+					DisableMetricSorting: !sorted,
+				})
+				reg.MustRegister(gv)
+
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := reg.Gather(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkGatherersGather(b *testing.B) {
 	for _, n := range []int{100, 1000, 10000} {
 		b.Run(fmt.Sprintf("metrics=%d", n), func(b *testing.B) {
