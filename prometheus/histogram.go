@@ -1702,8 +1702,6 @@ func waitForCooldown(count uint64, counts *histogramCounts) {
 	}
 }
 
-
-
 // atomicDecUint32 atomically decrements the uint32 p points to.  See
 // https://pkg.go.dev/sync/atomic#AddUint32 to understand how this is done.
 func atomicDecUint32(p *uint32) {

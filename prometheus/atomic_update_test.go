@@ -15,9 +15,45 @@ package prometheus
 
 import (
 	"math"
+	"strconv"
 	"sync"
 	"testing"
 )
+
+// contentionLevels are the goroutine counts used by the CAS contention
+// benchmarks.
+var contentionLevels = []int{1, 2, 4, 8, 16, 32, 64, 128}
+
+// benchmarkContendedAdd measures add calls performed by goroutines
+// goroutines sharing the same atomic state. Exactly b.N calls are
+// performed: the remainder of b.N divided by goroutines is assigned to the
+// first goroutine. Goroutines are spawned and parked on a start channel
+// before the timer starts so that goroutine creation is not measured.
+func benchmarkContendedAdd(b *testing.B, goroutines int, add func()) {
+	b.ReportAllocs()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	perGoroutine := b.N / goroutines
+	extra := b.N % goroutines
+
+	for i := range goroutines {
+		wg.Go(func() {
+			<-start
+			n := perGoroutine
+			if i == 0 {
+				n += extra
+			}
+			for range n {
+				add()
+			}
+		})
+	}
+
+	b.ResetTimer()
+	close(start)
+	wg.Wait()
+}
 
 // TestAtomicAddFloatConcurrent verifies that atomicAddFloat produces correct
 // results under high contention.
@@ -31,14 +67,12 @@ func TestAtomicAddFloatConcurrent(t *testing.T) {
 	var valBits uint64
 	var wg sync.WaitGroup
 
-	for i := 0; i < goroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < additions; j++ {
+	for range goroutines {
+		wg.Go(func() {
+			for range additions {
 				atomicAddFloat(&valBits, addValue)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -54,116 +88,42 @@ func TestAtomicAddFloatConcurrent(t *testing.T) {
 // BenchmarkAtomicAddFloatContention benchmarks atomicAddFloat under various
 // contention levels to verify it performs well in both low and high contention.
 func BenchmarkAtomicAddFloatContention(b *testing.B) {
-	table := []struct {
-		name       string
-		goroutines int
-	}{
-		{"goroutines=1", 1},
-		{"goroutines=2", 2},
-		{"goroutines=4", 4},
-		{"goroutines=8", 8},
-		{"goroutines=16", 16},
-		{"goroutines=32", 32},
-		{"goroutines=64", 64},
-		{"goroutines=128", 128},
-	}
-
-	for _, t := range table {
-		b.Run(t.name, func(b *testing.B) {
+	for _, goroutines := range contentionLevels {
+		b.Run("goroutines="+strconv.Itoa(goroutines), func(b *testing.B) {
 			var valBits uint64
-			var wg sync.WaitGroup
-
-			b.ResetTimer()
-			for i := 0; i < t.goroutines; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for j := 0; j < b.N/t.goroutines; j++ {
-						atomicAddFloat(&valBits, 1.5)
-					}
-				}()
-			}
-			wg.Wait()
+			benchmarkContendedAdd(b, goroutines, func() {
+				atomicAddFloat(&valBits, 1.5)
+			})
 		})
 	}
 }
 
 // BenchmarkCounterHighContention benchmarks Counter.Add under high contention.
 func BenchmarkCounterHighContention(b *testing.B) {
-	table := []struct {
-		name       string
-		goroutines int
-	}{
-		{"goroutines=1", 1},
-		{"goroutines=2", 2},
-		{"goroutines=4", 4},
-		{"goroutines=8", 8},
-		{"goroutines=16", 16},
-		{"goroutines=32", 32},
-		{"goroutines=64", 64},
-		{"goroutines=128", 128},
-	}
-
-	for _, t := range table {
-		b.Run(t.name, func(b *testing.B) {
+	for _, goroutines := range contentionLevels {
+		b.Run("goroutines="+strconv.Itoa(goroutines), func(b *testing.B) {
 			c := NewCounter(CounterOpts{
 				Name: "benchmark_counter",
 				Help: "A counter to benchmark it.",
 			})
-			b.ReportAllocs()
-			b.ResetTimer()
-
-			var wg sync.WaitGroup
-			for i := 0; i < t.goroutines; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for j := 0; j < b.N/t.goroutines; j++ {
-						c.Add(1.5)
-					}
-				}()
-			}
-			wg.Wait()
+			benchmarkContendedAdd(b, goroutines, func() {
+				c.Add(1.5)
+			})
 		})
 	}
 }
 
 // BenchmarkGaugeHighContention benchmarks Gauge.Add under high contention.
 func BenchmarkGaugeHighContention(b *testing.B) {
-	table := []struct {
-		name       string
-		goroutines int
-	}{
-		{"goroutines=1", 1},
-		{"goroutines=2", 2},
-		{"goroutines=4", 4},
-		{"goroutines=8", 8},
-		{"goroutines=16", 16},
-		{"goroutines=32", 32},
-		{"goroutines=64", 64},
-		{"goroutines=128", 128},
-	}
-
-	for _, t := range table {
-		b.Run(t.name, func(b *testing.B) {
+	for _, goroutines := range contentionLevels {
+		b.Run("goroutines="+strconv.Itoa(goroutines), func(b *testing.B) {
 			g := NewGauge(GaugeOpts{
 				Name: "benchmark_gauge",
 				Help: "A gauge to benchmark it.",
 			})
-			b.ReportAllocs()
-			b.ResetTimer()
-
-			var wg sync.WaitGroup
-			for i := 0; i < t.goroutines; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for j := 0; j < b.N/t.goroutines; j++ {
-						g.Add(1.5)
-					}
-				}()
-			}
-			wg.Wait()
+			benchmarkContendedAdd(b, goroutines, func() {
+				g.Add(1.5)
+			})
 		})
 	}
 }
