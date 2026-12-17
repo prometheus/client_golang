@@ -1835,6 +1835,17 @@ func TestAPIClientDo(t *testing.T) {
 			expectedWarnings: []string{"a"},
 			expectedInfos:    []string{"b"},
 		},
+		{
+			// A reverse proxy or auth gateway in front of Prometheus may
+			// answer with a successful status code and an HTML page.
+			code:     http.StatusOK,
+			response: "<html><body>Please log in</body></html>",
+			expectedErr: &Error{
+				Type:   ErrBadResponse,
+				Msg:    "invalid character '<' looking for beginning of value",
+				Detail: "<html><body>Please log in</body></html>",
+			},
+		},
 	}
 
 	tc := &testClient{
