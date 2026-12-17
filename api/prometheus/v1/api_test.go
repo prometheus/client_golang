@@ -1835,6 +1835,17 @@ func TestAPIClientDo(t *testing.T) {
 			expectedWarnings: []string{"a"},
 			expectedInfos:    []string{"b"},
 		},
+		{
+			// A reverse proxy or auth gateway in front of Prometheus may
+			// answer with a successful status code and an HTML page.
+			code:     http.StatusOK,
+			response: "<html><body>Please log in</body></html>",
+			expectedErr: &Error{
+				Type:   ErrBadResponse,
+				Msg:    "invalid character '<' looking for beginning of value",
+				Detail: "<html><body>Please log in</body></html>",
+			},
+		},
 	}
 
 	tc := &testClient{
@@ -2303,5 +2314,27 @@ func TestDoGetFallback(t *testing.T) {
 	}
 	if resp.Values != v.Encode() {
 		t.Fatalf("Mismatch in values")
+	}
+}
+
+func TestRulesResultReuse(t *testing.T) {
+	const first = `{"groups":[{"name":"old","rules":[{"type":"recording","name":"old_rate"}]}]}`
+	for _, next := range []string{
+		`{"groups":[{"name":"new","rules":[{"type":"alerting","name":"Down"}]}]}`,
+		`{"groups":[{"name":"new","rules":[]}]}`,
+	} {
+		var reused, fresh RulesResult
+		if err := gojson.Unmarshal([]byte(first), &reused); err != nil {
+			t.Fatal(err)
+		}
+		if err := gojson.Unmarshal([]byte(next), &reused); err != nil {
+			t.Fatal(err)
+		}
+		if err := gojson.Unmarshal([]byte(next), &fresh); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(reused, fresh) {
+			t.Errorf("decoding %s retained rules from the previous response: got %+v, want %+v", next, reused, fresh)
+		}
 	}
 }

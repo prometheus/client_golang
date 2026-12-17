@@ -393,6 +393,11 @@ type HistogramOpts struct {
 	// with the same fully-qualified name must have the same label names in
 	// their ConstLabels.
 	//
+	// Due to the way a Histogram is represented in the Prometheus text format
+	// and how it is handled by the Prometheus server internally, “le” is an
+	// illegal label name. Construction of a Histogram or HistogramVec will
+	// panic if this label name is used in ConstLabels.
+	//
 	// ConstLabels are only used rarely. In particular, do not use them to
 	// attach the same labels to all your metrics. Those use cases are
 	// better covered by target labels set by the scraping Prometheus
@@ -554,15 +559,8 @@ func newHistogram(desc *Desc, opts HistogramOpts, labelValues ...string) Histogr
 		panic(makeInconsistentCardinalityError(desc.fqName, desc.variableLabels.names, labelValues))
 	}
 
-	for _, n := range desc.variableLabels.names {
-		if n == bucketLabel {
-			panic(errBucketLabelNotAllowed)
-		}
-	}
-	for _, lp := range desc.constLabelPairs {
-		if lp.GetName() == bucketLabel {
-			panic(errBucketLabelNotAllowed)
-		}
+	if desc.hasLabelName(bucketLabel) {
+		panic(errBucketLabelNotAllowed)
 	}
 
 	if opts.now == nil {
@@ -1217,6 +1215,10 @@ type HistogramVec struct {
 
 // NewHistogramVec creates a new HistogramVec based on the provided HistogramOpts and
 // partitioned by the given label names.
+//
+// Due to the way a Histogram is represented in the Prometheus text format and
+// how it is handled by the Prometheus server internally, “le” is an illegal
+// label name. NewHistogramVec will panic if this label name is used.
 func NewHistogramVec(opts HistogramOpts, labelNames []string) *HistogramVec {
 	return V2.NewHistogramVec(HistogramVecOpts{
 		HistogramOpts:  opts,
@@ -1233,6 +1235,9 @@ func (v2) NewHistogramVec(opts HistogramVecOpts) *HistogramVec {
 		opts.ConstLabels,
 		WithUnit(opts.Unit),
 	)
+	if desc.hasLabelName(bucketLabel) {
+		panic(errBucketLabelNotAllowed)
+	}
 	return &HistogramVec{
 		MetricVec: V2.NewMetricVec(MetricVecOpts{
 			Desc: desc,
@@ -1923,10 +1928,16 @@ type constNativeHistogram struct {
 
 func validateCount(sum float64, count uint64, negativeBuckets, positiveBuckets map[int]int64, zeroBucket uint64) error {
 	var bucketPopulationSum int64
-	for _, v := range positiveBuckets {
+	for i, v := range positiveBuckets {
+		if v < 0 {
+			return fmt.Errorf("positive bucket %d has a negative count of %d", i, v)
+		}
 		bucketPopulationSum += v
 	}
-	for _, v := range negativeBuckets {
+	for i, v := range negativeBuckets {
+		if v < 0 {
+			return fmt.Errorf("negative bucket %d has a negative count of %d", i, v)
+		}
 		bucketPopulationSum += v
 	}
 	bucketPopulationSum += int64(zeroBucket)
@@ -1960,6 +1971,7 @@ func validateCount(sum float64, count uint64, negativeBuckets, positiveBuckets m
 // NewConstNativeHistogram returns an error if
 //   - the length of labelValues is not consistent with the variable labels in Desc or if Desc is invalid.
 //   - the schema passed is not between 8 and -4
+//   - a bucket in positiveBuckets or negativeBuckets has a negative count.
 //   - the sum of counts in all buckets including the zero bucket does not equal the count if sum is not NaN (or exceeds the count if sum is NaN)
 //
 // See https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#exponential-histograms for more details about the conversion from OTel to Prometheus.

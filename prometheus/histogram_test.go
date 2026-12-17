@@ -14,12 +14,14 @@
 package prometheus
 
 import (
+	"errors"
 	"math"
 	"math/rand"
 	"reflect"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -149,6 +151,53 @@ func TestHistogramNonMonotonicBuckets(t *testing.T) {
 				Buckets: buckets,
 			})
 		}()
+	}
+}
+
+func TestHistogramWithBucketLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		create func()
+	}{
+		{
+			name: "Histogram with le in ConstLabels",
+			create: func() {
+				_ = NewHistogram(HistogramOpts{
+					Name:        "test_histogram",
+					Help:        "helpless",
+					ConstLabels: Labels{"le": "test"},
+				})
+			},
+		},
+		{
+			name: "HistogramVec with le as a variable label",
+			create: func() {
+				_ = NewHistogramVec(HistogramOpts{
+					Name: "test_histogram",
+					Help: "helpless",
+				}, []string{"le"})
+			},
+		},
+		{
+			name: "HistogramVec with le in ConstLabels",
+			create: func() {
+				_ = NewHistogramVec(HistogramOpts{
+					Name:        "test_histogram",
+					Help:        "helpless",
+					ConstLabels: Labels{"le": "test"},
+				}, []string{"code"})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				err, _ := recover().(error)
+				if !errors.Is(err, errBucketLabelNotAllowed) {
+					t.Errorf("got panic %v, want %v", err, errBucketLabelNotAllowed)
+				}
+			}()
+			tc.create()
+		})
 	}
 }
 
@@ -2245,6 +2294,76 @@ func TestConstNativeHistogram(t *testing.T) {
 			got := m2.Histogram
 			if !proto.Equal(s.want, got) {
 				t.Errorf("want histogram %q, got %q", s.want, got)
+			}
+		})
+	}
+}
+
+func TestNewConstNativeHistogramInvalidBuckets(t *testing.T) {
+	desc := NewDesc("test_histogram", "Test help.", nil, nil)
+
+	for _, tc := range []struct {
+		name            string
+		count           uint64
+		sum             float64
+		positiveBuckets map[int]int64
+		negativeBuckets map[int]int64
+		zeroBucket      uint64
+		wantErr         string // Empty if no error is expected.
+	}{
+		{
+			name:            "valid buckets",
+			count:           4,
+			sum:             1,
+			positiveBuckets: map[int]int64{0: 2, 1: 1},
+			negativeBuckets: map[int]int64{0: 1},
+		},
+		{
+			name:            "negative count in a positive bucket",
+			count:           2,
+			sum:             2,
+			positiveBuckets: map[int]int64{0: 3, 1: -1},
+			wantErr:         "positive bucket 1 has a negative count of -1",
+		},
+		{
+			name:            "negative count in a negative bucket",
+			count:           2,
+			sum:             -2,
+			negativeBuckets: map[int]int64{0: 3, 1: -1},
+			wantErr:         "negative bucket 1 has a negative count of -1",
+		},
+		{
+			name:            "negative count with a NaN sum",
+			count:           5,
+			sum:             math.NaN(),
+			positiveBuckets: map[int]int64{0: -1},
+			zeroBucket:      2,
+			wantErr:         "positive bucket 0 has a negative count of -1",
+		},
+		{
+			name:            "bucket counts do not add up to the count",
+			count:           5,
+			sum:             2,
+			positiveBuckets: map[int]int64{0: 3},
+			wantErr:         "the sum of all bucket populations",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewConstNativeHistogram(
+				desc, tc.count, tc.sum, tc.positiveBuckets, tc.negativeBuckets,
+				tc.zeroBucket, 2, 0.001, time.Now(),
+			)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected an error containing %q, got none", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("unexpected error, want it to contain %q: %v", tc.wantErr, err)
 			}
 		})
 	}
