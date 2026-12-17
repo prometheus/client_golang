@@ -75,7 +75,7 @@ func InstrumentRoundTripperCounter(counter *prometheus.CounterVec, next http.Rou
 	return func(r *http.Request) (*http.Response, error) {
 		resp, err := next.RoundTrip(r)
 		if err == nil {
-			l := labels(pool, code, method, r.Method, resp.StatusCode, rtOpts.extraMethods...)
+			l := labels(pool, code, method, clientRequestMethod(r), resp.StatusCode, rtOpts.extraMethods...)
 			defer putLabels(pool, l)
 			for label, resolve := range rtOpts.extraLabelsFromRequest {
 				l[label] = resolve(r)
@@ -121,7 +121,7 @@ func InstrumentRoundTripperDuration(obs prometheus.ObserverVec, next http.RoundT
 		start := time.Now()
 		resp, err := next.RoundTrip(r)
 		if err == nil {
-			l := labels(pool, code, method, r.Method, resp.StatusCode, rtOpts.extraMethods...)
+			l := labels(pool, code, method, clientRequestMethod(r), resp.StatusCode, rtOpts.extraMethods...)
 			defer putLabels(pool, l)
 			for label, resolve := range rtOpts.extraLabelsFromRequest {
 				l[label] = resolve(r)
@@ -250,4 +250,14 @@ func InstrumentRoundTripperTrace(it *InstrumentTrace, next http.RoundTripper) Ro
 
 		return next.RoundTrip(r)
 	}
+}
+
+// clientRequestMethod returns the method of an outgoing request. As documented
+// on http.Request, an empty Method on a client request means GET. The request
+// is not modified.
+func clientRequestMethod(r *http.Request) string {
+	if r.Method == "" {
+		return http.MethodGet
+	}
+	return r.Method
 }

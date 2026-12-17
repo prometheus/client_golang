@@ -18,6 +18,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"sort"
 	"strings"
@@ -345,6 +346,77 @@ func TestInstrumentRoundTripperDynamicLabelUsesOutgoingRequest(t *testing.T) {
 			defer response.Body.Close()
 			if resolvedRequest != request {
 				t.Errorf("resolver received request %p, want outgoing request %p", resolvedRequest, request)
+			}
+		})
+	}
+}
+
+func TestInstrumentRoundTripperEmptyMethodIsGet(t *testing.T) {
+	// For client requests, net/http documents an empty Method as GET.
+	tests := []struct {
+		name       string
+		instrument func(reg *prometheus.Registry, next http.RoundTripper) http.RoundTripper
+		metric     string
+	}{
+		{
+			name: "counter",
+			instrument: func(reg *prometheus.Registry, next http.RoundTripper) http.RoundTripper {
+				counter := prometheus.NewCounterVec(
+					prometheus.CounterOpts{Name: "requests_total", Help: "Test counter."},
+					[]string{"method"},
+				)
+				reg.MustRegister(counter)
+				return InstrumentRoundTripperCounter(counter, next)
+			},
+			metric: "requests_total",
+		},
+		{
+			name: "duration",
+			instrument: func(reg *prometheus.Registry, next http.RoundTripper) http.RoundTripper {
+				duration := prometheus.NewHistogramVec(
+					prometheus.HistogramOpts{Name: "request_duration_seconds", Help: "Test histogram."},
+					[]string{"method"},
+				)
+				reg.MustRegister(duration)
+				return InstrumentRoundTripperDuration(duration, next)
+			},
+			metric: "request_duration_seconds",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			next := RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})
+			reg := prometheus.NewRegistry()
+			client := &http.Client{Transport: test.instrument(reg, next)}
+
+			u, err := url.Parse("http://example.test/metrics")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &http.Request{URL: u, Header: http.Header{}}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			if req.Method != "" {
+				t.Errorf("request method was mutated to %q", req.Method)
+			}
+
+			mfs, err := reg.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(mfs) != 1 || mfs[0].GetName() != test.metric || len(mfs[0].GetMetric()) != 1 {
+				t.Fatalf("got %v, want exactly one %s series", mfs, test.metric)
+			}
+			labels := mfs[0].GetMetric()[0].GetLabel()
+			if len(labels) != 1 || labels[0].GetName() != "method" || labels[0].GetValue() != "get" {
+				t.Errorf("got labels %v, want method=get", labels)
 			}
 		})
 	}
