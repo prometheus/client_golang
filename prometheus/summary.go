@@ -67,13 +67,18 @@ var errQuantileLabelNotAllowed = fmt.Errorf(
 	"%q is not allowed as label name in summaries", quantileLabel,
 )
 
-// validateObjectives panics if a quantile in objectives is not within [0, 1].
+// validateObjectives panics if a quantile in objectives is not within [0, 1]
+// or its allowed error is not within [0, 1].
 // Such a quantile would otherwise make Write panic with an index out of range
-// once the summary is collected.
+// once the summary is collected, and such an error would otherwise make the
+// reported quantiles silently wrong.
 func validateObjectives(objectives map[float64]float64) {
-	for q := range objectives {
+	for q, e := range objectives {
 		if math.IsNaN(q) || q < 0 || q > 1 {
 			panic(fmt.Errorf("illegal objective quantile %v, must be within [0, 1]", q))
+		}
+		if math.IsNaN(e) || e < 0 || e > 1 {
+			panic(fmt.Errorf("illegal objective error %v for quantile %v, must be within [0, 1]", e, q))
 		}
 	}
 }
@@ -134,8 +139,8 @@ type SummaryOpts struct {
 	// Objectives defines the quantile rank estimates with their respective
 	// absolute error. If Objectives[q] = e, then the value reported for q
 	// will be the φ-quantile value for some φ between q-e and q+e. Each q
-	// must be within [0, 1]. The default value is an empty map, resulting in
-	// a summary without quantiles.
+	// must be within [0, 1], and each e must be within [0, 1]. The default
+	// value is an empty map, resulting in a summary without quantiles.
 	Objectives map[float64]float64
 
 	// MaxAge defines the duration for which an observation stays relevant
