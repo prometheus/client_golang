@@ -11,6 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !promnoexpvar
+
 package collectors
 
 import "github.com/prometheus/client_golang/prometheus"
@@ -51,6 +53,11 @@ import "github.com/prometheus/client_golang/prometheus"
 // sample values.
 //
 // Anything that does not fit into the scheme above is silently ignored.
+//
+// Importing the expvar package, which this function uses, registers a handler
+// for /debug/vars on http.DefaultServeMux. Building with the promnoexpvar build
+// tag omits this function, so that the expvar package is not imported. See the
+// documentation of the prometheus package for details.
 func NewExpvarCollector(exports map[string]*prometheus.Desc) prometheus.Collector {
 	//nolint:staticcheck // Ignore SA1019 until v2.
 	return prometheus.NewExpvarCollector(exports)
