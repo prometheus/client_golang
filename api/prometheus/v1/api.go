@@ -1168,11 +1168,10 @@ func (h *apiClientImpl) doStream(ctx context.Context, sc api.StreamClient, req *
 		return handleErrorResponse(resp, body)
 	}
 
-	// If no into type was provided, tolerate arbitrary data.
-	if into == nil {
-		into = &gojson.RawMessage{}
-	}
 	_, untypedInto := into.(*gojson.RawMessage)
+	if into == nil {
+		untypedInto = true
+	}
 
 	// If the response indicated no content, and no specific typed data was expected, return early.
 	if http.StatusNoContent == code && untypedInto {
@@ -1228,30 +1227,7 @@ func (h *apiClientImpl) doStream(ctx context.Context, sc api.StreamClient, req *
 		break
 	}
 	dec := gojson.NewDecoder(br)
-
-	dataTarget := into
-	var dataCapture *unmarshalerCapture
-	if !untypedInto {
-		dataCapture = &unmarshalerCapture{target: into}
-		dataTarget = dataCapture
-	}
-
-	result := apiResponse{Data: dataTarget}
-	jsonErr := dec.Decode(&result)
-	if jsonErr == nil {
-		// Reject trailing tokens (matching json.Unmarshal) and consume trailing
-		// whitespace up to EOF so HTTP keep-alive connections can be reused.
-		if _, err := dec.Token(); err != io.EOF {
-			if err == nil {
-				jsonErr = errors.New("invalid character after top-level value")
-			} else {
-				jsonErr = err
-			}
-		}
-	}
-	if jsonErr == nil && dataCapture != nil && dataCapture.err != nil {
-		jsonErr = dataCapture.err
-	}
+	result, jsonErr := decodeAPIResponse(dec, into)
 
 	if canceled.Load() || ((jsonErr != nil || bodyReader.err != nil) && effectiveCtx != nil && effectiveCtx.Err() != nil) {
 		return resp, nil, nil, effectiveCtx.Err()
@@ -1338,21 +1314,288 @@ func (e *errTrackingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// unmarshalerCapture wraps a typed "data" target so that decode errors in the
-// "data" field do not abort decoding of subsequent envelope fields such as
-// "warnings" and "infos".
-type unmarshalerCapture struct {
-	target any
-	err    error
+type streamDecoder interface {
+	decodeJSON(dec *gojson.Decoder) error
 }
 
-func (c *unmarshalerCapture) UnmarshalJSON(b []byte) error {
-	if u, ok := c.target.(gojson.Unmarshaler); ok {
-		c.err = u.UnmarshalJSON(b)
-	} else {
-		c.err = gojson.Unmarshal(b, c.target)
+func (qr *queryResult) decodeJSON(dec *gojson.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		// JSON null is a no-op for json.Unmarshal into a struct implementing json.Unmarshaler.
+		return nil
+	}
+	if delim, ok := tok.(gojson.Delim); !ok || delim != '{' {
+		if ok && delim == '[' {
+			if skipErr := skipRemainingContainer(dec, 1); skipErr != nil {
+				return skipErr
+			}
+		}
+		return fmt.Errorf("json: cannot unmarshal %v into Go value of type queryResult", tok)
+	}
+
+	var (
+		valType    model.ValueType
+		typeSeen   bool
+		resultSeen bool
+		rawResult  gojson.RawMessage
+		streamErr  error
+	)
+
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return fmt.Errorf("json: expected object key, got %v", keyTok)
+		}
+
+		switch {
+		case key == "resultType" || strings.EqualFold(key, "resultType"):
+			if err := dec.Decode(&valType); err != nil {
+				if isSyntaxOrEOFError(err) {
+					return err
+				}
+				streamErr = err
+				continue
+			}
+			typeSeen = true
+		case key == "result" || strings.EqualFold(key, "result"):
+			resultSeen = true
+			if streamErr != nil {
+				if err := skipJSONValue(dec); err != nil {
+					return err
+				}
+				continue
+			}
+			if typeSeen {
+				rawResult = nil
+				if err := qr.decodeResultStream(dec, valType); err != nil {
+					if isSyntaxOrEOFError(err) {
+						return err
+					}
+					streamErr = err
+				}
+			} else {
+				if err := dec.Decode(&rawResult); err != nil {
+					return err
+				}
+			}
+		default:
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Consume closing '}'.
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+
+	if streamErr != nil {
+		return streamErr
+	}
+	if !typeSeen || !resultSeen || rawResult != nil {
+		return qr.decodeResultRaw(valType, rawResult)
 	}
 	return nil
+}
+
+func decodeAPIResponse(dec *gojson.Decoder, into any) (apiResponse, error) {
+	var result apiResponse
+
+	tok, err := dec.Token()
+	if err != nil {
+		return result, err
+	}
+	if tok == nil {
+		if _, err := dec.Token(); err != io.EOF {
+			if err == nil {
+				return result, errors.New("invalid character after top-level value")
+			}
+			return result, err
+		}
+		return result, nil
+	}
+	if delim, ok := tok.(gojson.Delim); !ok || delim != '{' {
+		return result, fmt.Errorf("json: cannot unmarshal %v into Go value of type apiResponse", tok)
+	}
+
+	var dataErr error
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return result, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return result, fmt.Errorf("json: expected object key, got %v", keyTok)
+		}
+
+		switch {
+		case key == "status" || strings.EqualFold(key, "status"):
+			if err := dec.Decode(&result.Status); err != nil {
+				return result, err
+			}
+		case key == "data" || strings.EqualFold(key, "data"):
+			if err := decodeData(dec, into); err != nil {
+				if isSyntaxOrEOFError(err) {
+					return result, err
+				}
+				dataErr = err
+			}
+		case key == "errorType" || strings.EqualFold(key, "errorType"):
+			if err := dec.Decode(&result.ErrorType); err != nil {
+				return result, err
+			}
+		case key == "error" || strings.EqualFold(key, "error"):
+			if err := dec.Decode(&result.Error); err != nil {
+				return result, err
+			}
+		case key == "warnings" || strings.EqualFold(key, "warnings"):
+			if err := dec.Decode(&result.Warnings); err != nil {
+				return result, err
+			}
+		case key == "infos" || strings.EqualFold(key, "infos"):
+			if err := dec.Decode(&result.Infos); err != nil {
+				return result, err
+			}
+		default:
+			if err := skipJSONValue(dec); err != nil {
+				return result, err
+			}
+		}
+	}
+
+	// Consume closing '}'.
+	if _, err := dec.Token(); err != nil {
+		return result, err
+	}
+
+	// Reject trailing tokens (matching json.Unmarshal) and consume trailing whitespace up to EOF.
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return result, errors.New("invalid character after top-level value")
+		}
+		return result, err
+	}
+
+	return result, dataErr
+}
+
+func decodeData(dec *gojson.Decoder, into any) error {
+	if into == nil {
+		return skipJSONValue(dec)
+	}
+	if sd, ok := into.(streamDecoder); ok {
+		return sd.decodeJSON(dec)
+	}
+	switch dst := into.(type) {
+	case *[]model.LabelSet:
+		return decodeSlice(dec, dst)
+	case *model.LabelNames:
+		return decodeSlice(dec, (*[]model.LabelName)(dst))
+	case *model.LabelValues:
+		return decodeSlice(dec, (*[]model.LabelValue)(dst))
+	case *[]MetricMetadata:
+		return decodeSlice(dec, dst)
+	case *[]ExemplarQueryResult:
+		return decodeSlice(dec, dst)
+	default:
+		return dec.Decode(into)
+	}
+}
+
+func decodeSlice[T any](dec *gojson.Decoder, dst *[]T) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		*dst = nil
+		return nil
+	}
+	if delim, ok := tok.(gojson.Delim); !ok || delim != '[' {
+		if ok && delim == '{' {
+			if skipErr := skipRemainingContainer(dec, 1); skipErr != nil {
+				return skipErr
+			}
+		}
+		return fmt.Errorf("json: cannot unmarshal %v into Go value of type %T", tok, *dst)
+	}
+	res := make([]T, 0)
+	var elemErr error
+	for dec.More() {
+		if elemErr != nil {
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+			continue
+		}
+		var elem T
+		if err := dec.Decode(&elem); err != nil {
+			if isSyntaxOrEOFError(err) {
+				return err
+			}
+			elemErr = err
+			continue
+		}
+		res = append(res, elem)
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if elemErr != nil {
+		return elemErr
+	}
+	*dst = res
+	return nil
+}
+
+func skipJSONValue(dec *gojson.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(gojson.Delim)
+	if !ok {
+		return nil
+	}
+	if delim != '{' && delim != '[' {
+		return fmt.Errorf("unexpected delimiter %q", delim)
+	}
+	return skipRemainingContainer(dec, 1)
+}
+
+func skipRemainingContainer(dec *gojson.Decoder, depth int) error {
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(gojson.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
+func isSyntaxOrEOFError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var syntaxErr *gojson.SyntaxError
+	return errors.As(err, &syntaxErr)
 }
 
 // DoGetFallback will attempt to do the request as-is, and on a 403, 405, or
