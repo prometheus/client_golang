@@ -460,3 +460,78 @@ func BenchmarkClient(b *testing.B) {
 		})
 	}
 }
+
+func TestDoStream(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("streamed-body"))
+	}))
+	defer ts.Close()
+
+	client, err := NewClient(Config{Address: ts.URL})
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+
+	sc, ok := client.(StreamClient)
+	if !ok {
+		t.Fatalf("expected Client from NewClient to implement StreamClient")
+	}
+
+	t.Run("reads streamed body", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL, nil)
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		resp, err := sc.DoStream(context.Background(), req)
+		if err != nil {
+			t.Fatalf("DoStream failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("failed to read body: %v", err)
+		}
+		if string(got) != "streamed-body" {
+			t.Fatalf("body = %q, want %q", string(got), "streamed-body")
+		}
+	})
+
+	t.Run("nil context does not panic", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL, nil)
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		var nilCtx context.Context
+		resp, err := sc.DoStream(nilCtx, req)
+		if err != nil {
+			t.Fatalf("DoStream with nil context failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("failed to read body: %v", err)
+		}
+		if string(got) != "streamed-body" {
+			t.Fatalf("body = %q, want %q", string(got), "streamed-body")
+		}
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		req, err := http.NewRequest(http.MethodGet, ts.URL, nil)
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		resp, err := sc.DoStream(ctx, req)
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	})
+}

@@ -19,18 +19,23 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
 
 	"github.com/prometheus/common/model"
+
+	"github.com/prometheus/client_golang/api"
 )
 
 type apiTest struct {
@@ -2336,5 +2341,629 @@ func TestRulesResultReuse(t *testing.T) {
 		if !reflect.DeepEqual(reused, fresh) {
 			t.Errorf("decoding %s retained rules from the previous response: got %+v, want %+v", next, reused, fresh)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestAPIClientDoStream(t *testing.T) {
+	tests := []struct {
+		name                string
+		code                int
+		body                string
+		into                func() any
+		expectedErr         *Error
+		expectedErrContains string
+		expectedWarnings    Warnings
+		expectedInfos       Infos
+		checkInto           func(t *testing.T, into any)
+	}{
+		{
+			name:             "200 matrix float streaming",
+			code:             http.StatusOK,
+			body:             `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"up"},"values":[[1677587259.055,"1"],[1677587274.055,"2"]]}]},"warnings":["w1"],"infos":["i1"]}` + "\n  ",
+			into:             func() any { return &queryResult{} },
+			expectedWarnings: Warnings{"w1"},
+			expectedInfos:    Infos{"i1"},
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				mv, ok := qr.v.(model.Matrix)
+				if !ok {
+					t.Fatalf("expected model.Matrix, got %T", qr.v)
+				}
+				if len(mv) != 1 || len(mv[0].Values) != 2 || mv[0].Values[1].Value != 2 {
+					t.Fatalf("unexpected matrix: %#v", mv)
+				}
+			},
+		},
+		{
+			name: "200 vector streaming",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"up"},"value":[1677587259,"1"]}]}}`,
+			into: func() any { return &queryResult{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				vv, ok := qr.v.(model.Vector)
+				if !ok || len(vv) != 1 || vv[0].Value != 1 {
+					t.Fatalf("unexpected vector: %#v", qr.v)
+				}
+			},
+		},
+		{
+			name: "200 scalar streaming",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"resultType":"scalar","result":[1677587259,"42"]}}`,
+			into: func() any { return &queryResult{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				sv, ok := qr.v.(*model.Scalar)
+				if !ok || sv.Value != 42 {
+					t.Fatalf("unexpected scalar: %#v", qr.v)
+				}
+			},
+		},
+		{
+			name: "200 string streaming",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"resultType":"string","result":[1677587259,"hello"]}}`,
+			into: func() any { return &queryResult{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				sv, ok := qr.v.(*model.String)
+				if !ok || sv.Value != "hello" {
+					t.Fatalf("unexpected string: %#v", qr.v)
+				}
+			},
+		},
+		{
+			name: "200 queryResult with result before resultType",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"result":[{"metric":{"__name__":"up"},"value":[1677587259,"3"]}],"resultType":"vector"}}`,
+			into: func() any { return &queryResult{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				vv, ok := qr.v.(model.Vector)
+				if !ok || len(vv) != 1 || vv[0].Value != 3 {
+					t.Fatalf("unexpected vector: %#v", qr.v)
+				}
+			},
+		},
+		{
+			name: "200 series slice streaming",
+			code: http.StatusOK,
+			body: `{"status":"success","data":[{"__name__":"up","job":"prom"},{"__name__":"down","job":"prom"}]}`,
+			into: func() any { return &[]model.LabelSet{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				got := *into.(*[]model.LabelSet)
+				if len(got) != 2 || got[0]["__name__"] != "up" || got[1]["__name__"] != "down" {
+					t.Fatalf("unexpected series: %#v", got)
+				}
+			},
+		},
+		{
+			name: "200 label values empty and unknown envelope field",
+			code: http.StatusOK,
+			body: `{"status":"success","extra":{"nested":[1,2,{"a":"b"}]},"data":[]}`,
+			into: func() any { return &model.LabelValues{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				got := *into.(*model.LabelValues)
+				if got == nil || len(got) != 0 {
+					t.Fatalf("expected non-nil empty LabelValues, got: %#v", got)
+				}
+			},
+		},
+		{
+			name: "204 no content with nil into",
+			code: http.StatusNoContent,
+			body: "",
+			into: func() any { return nil },
+		},
+		{
+			name: "200 nil into skips data",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"ignored":[1,2,3]}}`,
+			into: func() any { return nil },
+		},
+		{
+			name: "200 invalid resultType still captures trailing warnings and infos",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"resultType":"bogus","result":[]},"warnings":["warn-after-data"],"infos":["info-after-data"]}`,
+			into: func() any { return &queryResult{} },
+			expectedErr: &Error{
+				Type: ErrBadResponse,
+				Msg:  `unknown value type "bogus"`,
+			},
+			expectedWarnings: Warnings{"warn-after-data"},
+			expectedInfos:    Infos{"info-after-data"},
+		},
+		{
+			name: "200 invalid slice element still captures trailing warnings and infos",
+			code: http.StatusOK,
+			body: `{"status":"success","data":["ok",123,"still-ok"],"warnings":["w-slice"],"infos":["i-slice"]}`,
+			into: func() any { return &model.LabelValues{} },
+			expectedErr: &Error{
+				Type: ErrBadResponse,
+			},
+			expectedErrContains: "cannot unmarshal number",
+			expectedWarnings:    Warnings{"w-slice"},
+			expectedInfos:       Infos{"i-slice"},
+		},
+		{
+			name: "200 invalid LabelSet slice element still captures trailing warnings and infos",
+			code: http.StatusOK,
+			body: `{"status":"success","data":[{"__name__":"up"},{"":"bad"}],"warnings":["w-series"],"infos":["i-series"]}`,
+			into: func() any { return &[]model.LabelSet{} },
+			expectedErr: &Error{
+				Type: ErrBadResponse,
+			},
+			expectedErrContains: "is not a valid label name",
+			expectedWarnings:    Warnings{"w-series"},
+			expectedInfos:       Infos{"i-series"},
+		},
+		{
+			name: "200 trailing garbage rejected",
+			code: http.StatusOK,
+			body: `{"status":"success","data":null} garbage`,
+			into: func() any { return &gojson.RawMessage{} },
+			expectedErr: &Error{
+				Type: ErrBadResponse,
+				Msg:  "invalid character 'g' looking for beginning of value",
+			},
+		},
+		{
+			name: "200 non-JSON HTML response preserves detail",
+			code: http.StatusOK,
+			body: "<html><body>Please log in</body></html>",
+			into: func() any { return &gojson.RawMessage{} },
+			expectedErr: &Error{
+				Type:   ErrBadResponse,
+				Msg:    "invalid character '<' looking for beginning of value",
+				Detail: "<html><body>Please log in</body></html>",
+			},
+		},
+		{
+			name: "422 api error",
+			code: http.StatusUnprocessableEntity,
+			body: `{"status":"error","errorType":"bad_data","error":"failed","warnings":["w"]}`,
+			into: func() any { return &queryResult{} },
+			expectedErr: &Error{
+				Type: ErrBadData,
+				Msg:  "failed",
+			},
+			expectedWarnings: Warnings{"w"},
+		},
+		{
+			name: "422 bad json preserves detail",
+			code: http.StatusUnprocessableEntity,
+			body: "bad json",
+			into: func() any { return &queryResult{} },
+			expectedErr: &Error{
+				Type:   ErrClient,
+				Msg:    "client error: 422",
+				Detail: "bad json",
+			},
+		},
+		{
+			name: "503 server error preserves detail",
+			code: http.StatusServiceUnavailable,
+			body: "service unavailable body",
+			into: func() any { return &queryResult{} },
+			expectedErr: &Error{
+				Type:   ErrServer,
+				Msg:    "server error: 503",
+				Detail: "service unavailable body",
+			},
+		},
+		{
+			name: "200 status error with warnings and infos",
+			code: http.StatusOK,
+			body: `{"status":"error","errorType":"timeout","error":"timed out","warnings":["a"],"infos":["b"]}`,
+			into: func() any { return &gojson.RawMessage{} },
+			expectedErr: &Error{
+				Type: ErrTimeout,
+				Msg:  "timed out",
+			},
+			expectedWarnings: Warnings{"a"},
+			expectedInfos:    Infos{"b"},
+		},
+		{
+			name: "200 status error with data null into queryResult",
+			code: http.StatusOK,
+			body: `{"status":"error","errorType":"timeout","error":"timed out","data":null,"warnings":["w"]}`,
+			into: func() any { return &queryResult{} },
+			expectedErr: &Error{
+				Type: ErrTimeout,
+				Msg:  "timed out",
+			},
+			expectedWarnings: Warnings{"w"},
+		},
+		{
+			name: "200 status success with data null into queryResult",
+			code: http.StatusOK,
+			body: `{"status":"success","data":null}`,
+			into: func() any { return &queryResult{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				if qr.v != nil {
+					t.Fatalf("expected nil queryResult value, got %#v", qr.v)
+				}
+			},
+		},
+		{
+			name: "200 top-level null",
+			code: http.StatusOK,
+			body: `null`,
+			into: func() any { return &queryResult{} },
+		},
+		{
+			name: "200 top-level null with trailing garbage rejected",
+			code: http.StatusOK,
+			body: `null garbage`,
+			into: func() any { return &queryResult{} },
+			expectedErr: &Error{
+				Type: ErrBadResponse,
+				Msg:  "invalid character 'g' looking for beginning of value",
+			},
+		},
+		{
+			name: "200 vector with null element",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"resultType":"vector","result":[null]}}`,
+			into: func() any { return &queryResult{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				vv, ok := qr.v.(model.Vector)
+				if !ok || len(vv) != 1 || vv[0] != nil {
+					t.Fatalf("expected [nil] vector, got %#v", qr.v)
+				}
+			},
+		},
+		{
+			name: "200 matrix with null element",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"resultType":"matrix","result":[null]}}`,
+			into: func() any { return &queryResult{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				mv, ok := qr.v.(model.Matrix)
+				if !ok || len(mv) != 1 || mv[0] != nil {
+					t.Fatalf("expected [nil] matrix, got %#v", qr.v)
+				}
+			},
+		},
+		{
+			name: "200 duplicate result key after resultType uses latest result",
+			code: http.StatusOK,
+			body: `{"status":"success","data":{"result":[{"metric":{"__name__":"old"},"value":[1677587259,"1"]}],"resultType":"vector","result":[{"metric":{"__name__":"new"},"value":[1677587259,"2"]}]}}`,
+			into: func() any { return &queryResult{} },
+			checkInto: func(t *testing.T, into any) {
+				t.Helper()
+				qr := into.(*queryResult)
+				vv, ok := qr.v.(model.Vector)
+				if !ok || len(vv) != 1 || vv[0].Metric[model.MetricNameLabel] != "new" || vv[0].Value != 2 {
+					t.Fatalf("expected latest result 'new'=2, got %#v", qr.v)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyClosed atomic.Bool
+			baseClient, err := api.NewClient(api.Config{
+				Address: "http://example.com",
+				RoundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.code,
+						Header:     make(http.Header),
+						Body: &trackingReadCloser{
+							Reader: strings.NewReader(tc.body),
+							onClose: func() {
+								bodyClosed.Store(true)
+							},
+						},
+					}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			client := &apiClientImpl{client: baseClient}
+			req, err := http.NewRequest(http.MethodGet, "http://example.com/api/v1/query", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			into := tc.into()
+			_, warnings, infos, err := client.Do(context.Background(), req, into)
+
+			if !bodyClosed.Load() {
+				t.Fatalf("expected response body to be closed")
+			}
+			if !reflect.DeepEqual(tc.expectedWarnings, warnings) {
+				t.Fatalf("warnings = %v, want %v", warnings, tc.expectedWarnings)
+			}
+			if !reflect.DeepEqual(tc.expectedInfos, infos) {
+				t.Fatalf("infos = %v, want %v", infos, tc.expectedInfos)
+			}
+
+			if tc.expectedErr != nil {
+				if err == nil {
+					t.Fatalf("expected error %v, got nil", tc.expectedErr)
+				}
+				var apiErr *Error
+				if !errors.As(err, &apiErr) {
+					t.Fatalf("expected *v1.Error, got %T: %v", err, err)
+				}
+				if apiErr.Type != tc.expectedErr.Type || apiErr.Detail != tc.expectedErr.Detail {
+					t.Fatalf("error = %#v, want %#v", apiErr, tc.expectedErr)
+				}
+				if tc.expectedErrContains != "" {
+					if !strings.Contains(apiErr.Msg, tc.expectedErrContains) {
+						t.Fatalf("error msg = %q, want substring %q", apiErr.Msg, tc.expectedErrContains)
+					}
+				} else if apiErr.Msg != tc.expectedErr.Msg {
+					t.Fatalf("error = %#v, want %#v", apiErr, tc.expectedErr)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.checkInto != nil {
+				tc.checkInto(t, into)
+			}
+		})
+	}
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	onClose func()
+}
+
+func (r *trackingReadCloser) Close() error {
+	if r.onClose != nil {
+		r.onClose()
+	}
+	return nil
+}
+
+type blockingStreamBody struct {
+	readStarted chan struct{}
+	closed      chan struct{}
+	startOnce   sync.Once
+	closeOnce   sync.Once
+}
+
+func (b *blockingStreamBody) Read(_ []byte) (int, error) {
+	b.startOnce.Do(func() {
+		close(b.readStarted)
+	})
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *blockingStreamBody) Close() error {
+	b.closeOnce.Do(func() {
+		close(b.closed)
+	})
+	return nil
+}
+
+type errReader struct {
+	err error
+}
+
+func (e errReader) Read(_ []byte) (int, error) { return 0, e.err }
+func (e errReader) Close() error               { return nil }
+
+func TestAPIClientStreamContextCancellation(t *testing.T) {
+	t.Run("slow HTTP server cancels promptly", func(t *testing.T) {
+		serverDone := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"success","data":`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-serverDone
+		}))
+		defer func() {
+			close(serverDone)
+			ts.Close()
+		}()
+
+		baseClient, err := api.NewClient(api.Config{Address: ts.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		promAPI := NewAPI(baseClient)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, _, _, err = promAPI.Query(ctx, "up", time.Now())
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Query did not return promptly on cancellation: took %v", elapsed)
+		}
+	})
+
+	t.Run("custom RoundTripper ignoring req.Context cancels via AfterFunc", func(t *testing.T) {
+		body := &blockingStreamBody{
+			readStarted: make(chan struct{}),
+			closed:      make(chan struct{}),
+		}
+		defer body.Close()
+
+		baseClient, err := api.NewClient(api.Config{
+			Address: "http://example.com",
+			RoundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       body,
+				}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		promAPI := NewAPI(baseClient)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-body.readStarted:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, _, qErr := promAPI.Query(ctx, "up", time.Now())
+			errCh <- qErr
+		}()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Query did not return promptly after context cancellation")
+		}
+	})
+
+	t.Run("underlying read error is returned unwrapped", func(t *testing.T) {
+		sentinelErr := errors.New("connection reset by peer")
+		baseClient, err := api.NewClient(api.Config{
+			Address: "http://example.com",
+			RoundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       errReader{err: sentinelErr},
+				}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		promAPI := NewAPI(baseClient)
+
+		_, _, _, err = promAPI.Query(context.Background(), "up", time.Now())
+		if !errors.Is(err, sentinelErr) {
+			t.Fatalf("expected %v, got: %v", sentinelErr, err)
+		}
+	})
+}
+
+func TestAPIClientStreamKeepAlive(t *testing.T) {
+	var newConns atomic.Int32
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"scalar","result":[1677587259,"1"]}}` + "\n"))
+	}))
+	ts.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	ts.Start()
+	defer ts.Close()
+
+	baseClient, err := api.NewClient(api.Config{
+		Address: ts.URL,
+		Client:  ts.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	promAPI := NewAPI(baseClient)
+
+	for i := range 5 {
+		v, _, _, err := promAPI.Query(context.Background(), "1", time.Now())
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+		if sv, ok := v.(*model.Scalar); !ok || sv.Value != 1 {
+			t.Fatalf("request %d unexpected result: %#v", i, v)
+		}
+	}
+
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused TCP connection across 5 requests, got %d", got)
+	}
+}
+
+type nonStreamingClient struct {
+	baseURL *url.URL
+	status  int
+	body    []byte
+	doCalls int
+}
+
+func (c *nonStreamingClient) URL(ep string, _ map[string]string) *url.URL {
+	u := *c.baseURL
+	u.Path = ep
+	return &u
+}
+
+func (c *nonStreamingClient) Do(_ context.Context, _ *http.Request) (*http.Response, []byte, error) {
+	c.doCalls++
+	return &http.Response{StatusCode: c.status}, c.body, nil
+}
+
+func TestAPIClientNonStreamingFallback(t *testing.T) {
+	u, err := url.Parse("http://example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure nonStreamingClient does NOT implement api.StreamClient.
+	var c api.Client = &nonStreamingClient{
+		baseURL: u,
+		status:  http.StatusOK,
+		body:    []byte(`{"status":"success","data":{"resultType":"scalar","result":[1677587259,"7"]}}`),
+	}
+	if _, ok := c.(api.StreamClient); ok {
+		t.Fatal("nonStreamingClient must not implement api.StreamClient")
+	}
+
+	promAPI := NewAPI(c)
+	v, _, _, err := promAPI.Query(context.Background(), "7", time.Now())
+	if err != nil {
+		t.Fatalf("Query with non-streaming client failed: %v", err)
+	}
+	if sv, ok := v.(*model.Scalar); !ok || sv.Value != 7 {
+		t.Fatalf("unexpected result: %#v", v)
+	}
+	if c.(*nonStreamingClient).doCalls != 1 {
+		t.Fatalf("expected 1 Do call, got %d", c.(*nonStreamingClient).doCalls)
 	}
 }

@@ -35,29 +35,68 @@ func (qr *queryResult) UnmarshalJSON(b []byte) error {
 		return err
 	}
 
-	switch v.Type {
+	return qr.decodeResultRaw(v.Type, v.Result)
+}
+
+func (qr *queryResult) decodeResultRaw(valType model.ValueType, raw json.RawMessage) error {
+	var err error
+	switch valType {
 	case model.ValScalar:
 		var sv model.Scalar
-		err = json.Unmarshal(v.Result, &sv)
+		err = json.Unmarshal(raw, &sv)
 		qr.v = &sv
 
 	case model.ValString:
 		var strv model.String
-		err = json.Unmarshal(v.Result, &strv)
+		err = json.Unmarshal(raw, &strv)
 		qr.v = &strv
 
 	case model.ValVector:
 		var vv model.Vector
-		err = json.Unmarshal(v.Result, &vv)
+		err = json.Unmarshal(raw, &vv)
 		qr.v = vv
 
 	case model.ValMatrix:
 		var mv model.Matrix
-		err = json.Unmarshal(v.Result, &mv)
+		err = json.Unmarshal(raw, &mv)
 		qr.v = mv
 
 	default:
-		err = fmt.Errorf("unexpected value type %q", v.Type)
+		err = fmt.Errorf("unexpected value type %q", valType)
 	}
 	return err
+}
+
+func (qr *queryResult) decodeResultStream(dec *json.Decoder, valType model.ValueType) error {
+	switch valType {
+	case model.ValScalar:
+		var sv model.Scalar
+		err := dec.Decode(&sv)
+		qr.v = &sv
+		return err
+
+	case model.ValString:
+		var strv model.String
+		err := dec.Decode(&strv)
+		qr.v = &strv
+		return err
+
+	case model.ValVector:
+		var vv model.Vector
+		err := decodeSlice(dec, (*[]*model.Sample)(&vv))
+		qr.v = vv
+		return err
+
+	case model.ValMatrix:
+		var mv model.Matrix
+		err := decodeSlice(dec, (*[]*model.SampleStream)(&mv))
+		qr.v = mv
+		return err
+
+	default:
+		if err := skipJSONValue(dec); err != nil {
+			return err
+		}
+		return fmt.Errorf("unexpected value type %q", valType)
+	}
 }

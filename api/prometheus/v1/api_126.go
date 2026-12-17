@@ -197,29 +197,127 @@ func (qr *queryResult) UnmarshalJSON(b []byte) error {
 		return err
 	}
 
-	switch v.Type {
+	return qr.decodeResultRaw(v.Type, v.Result)
+}
+
+func (qr *queryResult) decodeResultRaw(valType model.ValueType, raw gojson.RawMessage) error {
+	var err error
+	switch valType {
 	case model.ValScalar:
 		var sv model.Scalar
-		err = jsoniter.Unmarshal(v.Result, &sv)
+		err = jsoniter.Unmarshal(raw, &sv)
 		qr.v = &sv
 
 	case model.ValString:
 		var strv model.String
-		err = jsoniter.Unmarshal(v.Result, &strv)
+		err = jsoniter.Unmarshal(raw, &strv)
 		qr.v = &strv
 
 	case model.ValVector:
 		var vv model.Vector
-		err = jsoniter.Unmarshal(v.Result, &vv)
+		err = jsoniter.Unmarshal(raw, &vv)
 		qr.v = vv
 
 	case model.ValMatrix:
 		var mv model.Matrix
-		err = jsoniter.Unmarshal(v.Result, &mv)
+		err = jsoniter.Unmarshal(raw, &mv)
 		qr.v = mv
 
 	default:
-		err = fmt.Errorf("unexpected value type %q", v.Type)
+		err = fmt.Errorf("unexpected value type %q", valType)
 	}
 	return err
+}
+
+func (qr *queryResult) decodeResultStream(dec *gojson.Decoder, valType model.ValueType) error {
+	switch valType {
+	case model.ValScalar:
+		var raw gojson.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return err
+		}
+		var sv model.Scalar
+		err := jsoniter.Unmarshal(raw, &sv)
+		qr.v = &sv
+		return err
+
+	case model.ValString:
+		var raw gojson.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return err
+		}
+		var strv model.String
+		err := jsoniter.Unmarshal(raw, &strv)
+		qr.v = &strv
+		return err
+
+	case model.ValVector:
+		var vv model.Vector
+		err := decodeSliceJSONIter(dec, (*[]*model.Sample)(&vv))
+		qr.v = vv
+		return err
+
+	case model.ValMatrix:
+		var mv model.Matrix
+		err := decodeSliceJSONIter(dec, (*[]*model.SampleStream)(&mv))
+		qr.v = mv
+		return err
+
+	default:
+		if err := skipJSONValue(dec); err != nil {
+			return err
+		}
+		return fmt.Errorf("unexpected value type %q", valType)
+	}
+}
+
+func decodeSliceJSONIter[T any](dec *gojson.Decoder, dst *[]T) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		*dst = nil
+		return nil
+	}
+	if delim, ok := tok.(gojson.Delim); !ok || delim != '[' {
+		if ok && delim == '{' {
+			if skipErr := skipRemainingContainer(dec, 1); skipErr != nil {
+				return skipErr
+			}
+		}
+		return fmt.Errorf("json: cannot unmarshal %v into Go value of type %T", tok, *dst)
+	}
+	res := make([]T, 0)
+	var raw gojson.RawMessage
+	var elemErr error
+	for dec.More() {
+		if elemErr != nil {
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := dec.Decode(&raw); err != nil {
+			if isSyntaxOrEOFError(err) {
+				return err
+			}
+			elemErr = err
+			continue
+		}
+		var elem T
+		if err := jsoniter.Unmarshal(raw, &elem); err != nil {
+			elemErr = err
+			continue
+		}
+		res = append(res, elem)
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if elemErr != nil {
+		return elemErr
+	}
+	*dst = res
+	return nil
 }

@@ -14,14 +14,19 @@ package v1
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/common/model"
+
+	"github.com/prometheus/client_golang/api"
 )
 
 func generateData(timeseries, datapoints int) (floatMatrix, histogramMatrix model.Matrix) {
@@ -502,4 +507,102 @@ func genSampleHistogram() *model.SampleHistogram {
 			},
 		},
 	}
+}
+
+type staticRoundTripper struct {
+	body []byte
+}
+
+func (s staticRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(s.body)),
+	}, nil
+}
+
+func BenchmarkAPIClient(b *testing.B) {
+	ctx := context.Background()
+	rng := Range{
+		Start: time.Unix(1677580000, 0),
+		End:   time.Unix(1677587274, 0),
+		Step:  15 * time.Second,
+	}
+
+	for _, tc := range []struct {
+		name       string
+		timeseries int
+		datapoints int
+	}{
+		{name: "QueryRange-matrix-floats-10x10", timeseries: 10, datapoints: 10},
+		{name: "QueryRange-matrix-floats-100x100", timeseries: 100, datapoints: 100},
+		{name: "QueryRange-matrix-floats-1000x100", timeseries: 1000, datapoints: 100},
+	} {
+		floats, _ := generateData(tc.timeseries, tc.datapoints)
+		payload, err := json.Marshal(apiResponse{
+			Status: "success",
+			Data: queryResult{
+				Type:   model.ValMatrix,
+				Result: floats,
+			},
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		client, err := api.NewClient(api.Config{
+			Address:      "http://localhost:9090",
+			RoundTripper: staticRoundTripper{body: payload},
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		promAPI := NewAPI(client)
+
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				if _, _, _, err := promAPI.QueryRange(ctx, "up", rng); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+
+	// Benchmark Series with 5000 label sets.
+	series := make([]model.LabelSet, 5000)
+	for i := range series {
+		series[i] = model.LabelSet{
+			model.MetricNameLabel: model.LabelValue("metric_" + strconv.Itoa(i)),
+			"instance":            model.LabelValue("localhost:9090"),
+			"job":                 model.LabelValue("prometheus"),
+			"env":                 model.LabelValue("production"),
+		}
+	}
+	seriesPayload, err := json.Marshal(apiResponse{
+		Status: "success",
+		Data:   series,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	seriesClient, err := api.NewClient(api.Config{
+		Address:      "http://localhost:9090",
+		RoundTripper: staticRoundTripper{body: seriesPayload},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	seriesAPI := NewAPI(seriesClient)
+
+	b.Run("Series-5000", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(seriesPayload)))
+		for b.Loop() {
+			if _, _, _, err := seriesAPI.Series(ctx, []string{"up"}, rng.Start, rng.End); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
