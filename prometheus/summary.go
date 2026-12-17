@@ -214,15 +214,8 @@ func newSummary(desc *Desc, opts SummaryOpts, labelValues ...string) Summary {
 		panic(makeInconsistentCardinalityError(desc.fqName, desc.variableLabels.names, labelValues))
 	}
 
-	for _, n := range desc.variableLabels.names {
-		if n == quantileLabel {
-			panic(errQuantileLabelNotAllowed)
-		}
-	}
-	for _, lp := range desc.constLabelPairs {
-		if lp.GetName() == quantileLabel {
-			panic(errQuantileLabelNotAllowed)
-		}
+	if desc.hasLabelName(quantileLabel) {
+		panic(errQuantileLabelNotAllowed)
 	}
 
 	if opts.Objectives == nil {
@@ -600,11 +593,6 @@ func NewSummaryVec(opts SummaryOpts, labelNames []string) *SummaryVec {
 
 // NewSummaryVec creates a new SummaryVec based on the provided SummaryVecOpts.
 func (v2) NewSummaryVec(opts SummaryVecOpts) *SummaryVec {
-	for _, ln := range opts.VariableLabels.labelNames() {
-		if ln == quantileLabel {
-			panic(errQuantileLabelNotAllowed)
-		}
-	}
 	validateObjectives(opts.Objectives)
 	desc := V2.NewDesc(
 		BuildFQName(opts.Namespace, opts.Subsystem, opts.Name),
@@ -613,6 +601,9 @@ func (v2) NewSummaryVec(opts SummaryVecOpts) *SummaryVec {
 		opts.ConstLabels,
 		WithUnit(opts.Unit),
 	)
+	if desc.hasLabelName(quantileLabel) {
+		panic(errQuantileLabelNotAllowed)
+	}
 	return &SummaryVec{
 		MetricVec: V2.NewMetricVec(MetricVecOpts{
 			Desc: desc,
