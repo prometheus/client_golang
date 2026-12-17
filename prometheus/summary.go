@@ -297,8 +297,14 @@ type summary struct {
 	selfCollector
 
 	bufMtx sync.Mutex // Protects hotBuf and hotBufExpTime.
-	mtx    sync.Mutex // Protects every other moving part.
-	// Lock bufMtx before mtx if both are needed.
+
+	// Both Write and asyncFlush need exclusive access to the cold buffer
+	// and streams. Serialize scrapes with writeMtx so they can take the
+	// read side of mtx. This lets a pending asyncFlush block new scrapes
+	// rather than being repeatedly overtaken by them.
+	// Never wait for mtx while holding bufMtx.
+	writeMtx sync.Mutex
+	mtx      sync.RWMutex
 
 	desc *Desc
 
@@ -332,7 +338,8 @@ func (s *summary) Observe(v float64) {
 	defer s.bufMtx.Unlock()
 
 	now := s.now()
-	if now.After(s.hotBufExpTime) {
+	// Another observer may be waiting to flush a full buffer.
+	if s.needsFlush(now) {
 		s.asyncFlush(now)
 	}
 	s.hotBuf = append(s.hotBuf, v)
@@ -347,8 +354,9 @@ func (s *summary) Write(out *dto.Metric) error {
 	}
 	qs := make([]*dto.Quantile, 0, len(s.objectives))
 
+	s.writeMtx.Lock()
+	s.mtx.RLock()
 	s.bufMtx.Lock()
-	s.mtx.Lock()
 	// Swap bufs even if hotBuf is empty to set new hotBufExpTime.
 	s.swapBufs(s.now())
 	s.bufMtx.Unlock()
@@ -370,7 +378,8 @@ func (s *summary) Write(out *dto.Metric) error {
 		})
 	}
 
-	s.mtx.Unlock()
+	s.mtx.RUnlock()
+	s.writeMtx.Unlock()
 
 	if len(qs) > 0 {
 		sort.Sort(quantSort(qs))
@@ -386,9 +395,23 @@ func (s *summary) newStream() *quantile.Stream {
 	return quantile.NewTargeted(s.objectives)
 }
 
-// asyncFlush needs bufMtx locked.
+// Called with bufMtx held.
+func (s *summary) needsFlush(now time.Time) bool {
+	return len(s.hotBuf) == cap(s.hotBuf) || now.After(s.hotBufExpTime)
+}
+
+// Called with bufMtx held. May release it while waiting for mtx.
 func (s *summary) asyncFlush(now time.Time) {
-	s.mtx.Lock()
+	if !s.mtx.TryLock() {
+		s.bufMtx.Unlock()
+		s.mtx.Lock()
+		s.bufMtx.Lock()
+		// Another flush may have swapped the buffers while we waited.
+		if !s.needsFlush(now) {
+			s.mtx.Unlock()
+			return
+		}
+	}
 	s.swapBufs(now)
 
 	// Unblock the original goroutine that was responsible for the mutation
@@ -400,7 +423,7 @@ func (s *summary) asyncFlush(now time.Time) {
 	}()
 }
 
-// rotateStreams needs mtx AND bufMtx locked.
+// maybeRotateStreams needs mtx locked.
 func (s *summary) maybeRotateStreams() {
 	for !s.hotBufExpTime.Equal(s.headStreamExpTime) {
 		s.headStream.Reset()

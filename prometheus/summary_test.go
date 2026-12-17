@@ -312,6 +312,74 @@ func BenchmarkSummaryWrite8(b *testing.B) {
 	benchmarkSummaryWrite(8, b)
 }
 
+func BenchmarkSummaryConcurrentObserveWithScrape(b *testing.B) {
+	s := NewSummary(SummaryOpts{
+		Name:       "benchmark_summary",
+		Objectives: map[float64]float64{0.5: 0.05, 0.9: 0.01, 0.99: 0.001},
+	})
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	wg.Go(func() {
+		var m dto.Metric
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				s.Write(&m)
+			}
+		}
+	})
+	b.RunParallel(func(pb *testing.PB) {
+		for i := 0; pb.Next(); i++ {
+			s.Observe(float64(i % 1000))
+		}
+	})
+	close(done)
+	wg.Wait()
+
+	var m dto.Metric
+	s.Write(&m)
+	if m.Summary.GetSampleCount() != uint64(b.N) {
+		b.Fatalf("Unexpected summary: %v", m.Summary)
+	}
+}
+
+func TestSummaryConcurrentFlush(t *testing.T) {
+	// Force frequent buffer swaps while observations and scrapes compete.
+	const capacity = 2
+	s := NewSummary(SummaryOpts{
+		Name:       "test_summary",
+		Objectives: map[float64]float64{0.5: 0.05},
+		BufCap:     capacity,
+	}).(*summary)
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range 1000 {
+				s.Observe(3)
+			}
+		})
+		wg.Go(func() {
+			var m dto.Metric
+			for range 100 {
+				s.Write(&m)
+			}
+		})
+	}
+	wg.Wait()
+
+	var m dto.Metric
+	s.Write(&m)
+	if m.Summary.GetSampleCount() != 2000 || m.Summary.GetSampleSum() != 6000 || m.Summary.Quantile[0].GetValue() != 3 {
+		t.Errorf("Unexpected summary: %v", m.Summary)
+	}
+	if cap(s.hotBuf) != capacity || cap(s.coldBuf) != capacity {
+		t.Errorf("Buffer capacities grew to %d and %d", cap(s.hotBuf), cap(s.coldBuf))
+	}
+}
+
 func TestSummaryConcurrency(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping test in short mode.")
