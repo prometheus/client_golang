@@ -231,19 +231,22 @@ func TestWriteHandler_StatusCode(t *testing.T) {
 	storeErr := errors.New("storage error")
 
 	for _, tc := range []struct {
-		name     string
-		resp     *WriteResponse
-		err      error
-		expected int
+		name             string
+		resp             *WriteResponse
+		err              error
+		expected         int
+		omitStatsHeaders bool
 	}{
 		{name: "success with default response", resp: NewWriteResponse(), expected: http.StatusNoContent},
 		{name: "success with nil response", resp: nil, expected: http.StatusNoContent},
 		{name: "success with zero value response", resp: &WriteResponse{}, expected: http.StatusNoContent},
 		{name: "success with explicit status", resp: withCode(http.StatusOK), expected: http.StatusOK},
+		{name: "success with 202 Accepted omits unconfirmed stats headers", resp: withCode(http.StatusAccepted), expected: http.StatusAccepted, omitStatsHeaders: true},
 		{name: "error with default response", resp: NewWriteResponse(), err: storeErr, expected: http.StatusInternalServerError},
 		{name: "error with nil response", resp: nil, err: storeErr, expected: http.StatusInternalServerError},
 		{name: "error with zero value response", resp: &WriteResponse{}, err: storeErr, expected: http.StatusInternalServerError},
 		{name: "error with explicit 2xx status", resp: withCode(http.StatusOK), err: storeErr, expected: http.StatusInternalServerError},
+		{name: "error with 202 Accepted replaces status with 500 and writes stats headers", resp: withCode(http.StatusAccepted), err: storeErr, expected: http.StatusInternalServerError},
 		{name: "error with explicit 4xx status", resp: withCode(http.StatusBadRequest), err: storeErr, expected: http.StatusBadRequest},
 		{name: "error with explicit 5xx status", resp: withCode(http.StatusServiceUnavailable), err: storeErr, expected: http.StatusServiceUnavailable},
 	} {
@@ -263,6 +266,15 @@ func TestWriteHandler_StatusCode(t *testing.T) {
 			}
 			if tc.err != nil && !strings.Contains(rec.Body.String(), tc.err.Error()) {
 				t.Fatalf("expected body to contain %q, got %q", tc.err.Error(), rec.Body.String())
+			}
+			wantHeader := "0"
+			if tc.omitStatsHeaders {
+				wantHeader = ""
+			}
+			for _, hdr := range []string{writtenSamplesHeader, writtenHistogramsHeader, writtenExemplarsHeader} {
+				if got := rec.Header().Get(hdr); got != wantHeader {
+					t.Errorf("header %s: want %q, got %q", hdr, wantHeader, got)
+				}
 			}
 		})
 	}
