@@ -938,3 +938,30 @@ nano_ex_total 1.0 # {trace_id="t"} 1.0 1600000000.000000002
 		}
 	})
 }
+
+// Native histogram exemplars cannot be represented in OpenMetrics 1.0 text,
+// so expected metrics parsed from OpenMetrics never carry them. Comparing
+// counts against an empty expected list would reject valid histograms.
+func TestCompareOpenMetricsExemplarsNativeHistogram(t *testing.T) {
+	newFamily := func(withNativeExemplar bool) []*dto.MetricFamily {
+		m := &dto.Metric{Histogram: &dto.Histogram{SampleCount: new(uint64(1)), SampleSum: new(2.5)}}
+		if withNativeExemplar {
+			m.Histogram.Exemplars = []*dto.Exemplar{{
+				Label: []*dto.LabelPair{{Name: new("trace_id"), Value: new("xyz")}},
+				Value: new(2.5),
+			}}
+		}
+		return []*dto.MetricFamily{{
+			Name:   new("my_hist"),
+			Help:   new("A histogram"),
+			Type:   dto.MetricType_HISTOGRAM.Enum(),
+			Metric: []*dto.Metric{m},
+		}}
+	}
+	if err := compareOpenMetricsExemplars(newFamily(true), newFamily(false), model.NoEscaping, true); err != nil {
+		t.Fatalf("expected native histogram exemplars to be skipped when expected list is empty, got: %v", err)
+	}
+	if err := compareOpenMetricsExemplars(newFamily(false), newFamily(true), model.NoEscaping, true); err == nil {
+		t.Fatal("expected exemplar presence mismatch when expected carries a native exemplar and got does not, got nil")
+	}
+}

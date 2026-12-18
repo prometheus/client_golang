@@ -611,12 +611,17 @@ func compareOpenMetricsExemplars(got, want []*dto.MetricFamily, scheme model.Esc
 						return err
 					}
 				}
-				if len(gm.Histogram.Exemplars) != len(wm.Histogram.Exemplars) {
-					return fmt.Errorf("native histogram exemplar count mismatch for %q: got %d, want %d", gmf.GetName(), len(gm.Histogram.Exemplars), len(wm.Histogram.Exemplars))
-				}
-				for k := range gm.Histogram.Exemplars {
-					if err := compareExemplar(gmf.GetName(), fmt.Sprintf("native[%d]", k), gm.Histogram.Exemplars[k], wm.Histogram.Exemplars[k], ignoreTimestamps); err != nil {
-						return err
+				// Native histogram exemplars cannot be represented in
+				// OpenMetrics 1.0 text, so an empty expected list means
+				// "not specified" rather than "none expected".
+				if len(wm.Histogram.Exemplars) > 0 {
+					if len(gm.Histogram.Exemplars) != len(wm.Histogram.Exemplars) {
+						return fmt.Errorf("native histogram exemplar count mismatch for %q: got %d, want %d", gmf.GetName(), len(gm.Histogram.Exemplars), len(wm.Histogram.Exemplars))
+					}
+					for k := range gm.Histogram.Exemplars {
+						if err := compareExemplar(gmf.GetName(), fmt.Sprintf("native[%d]", k), gm.Histogram.Exemplars[k], wm.Histogram.Exemplars[k], ignoreTimestamps); err != nil {
+							return err
+						}
 					}
 				}
 			}
