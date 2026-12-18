@@ -14,13 +14,18 @@
 package testutil
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -535,5 +540,428 @@ other_total 1.0
 				t.Errorf("unexpected metric output, got %q, expected %q", got, test.expected)
 			}
 		})
+	}
+}
+
+func TestGatherAndCompareWithOptions(t *testing.T) {
+	omFmt, err := expfmt.NewOpenMetricsFormat("1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := prometheus.NewPedanticRegistry()
+	counter := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "my_counter_total",
+		Help: "Some counter with exemplar",
+	})
+	if err := reg.Register(counter); err != nil {
+		t.Fatal(err)
+	}
+	counter.(prometheus.ExemplarAdder).AddWithExemplar(1, prometheus.Labels{"trace_id": "abc"})
+
+	expected := `# HELP my_counter Some counter with exemplar
+# TYPE my_counter counter
+my_counter_total 1.0 # {trace_id="abc"} 1.0
+# EOF
+`
+
+	// Compare with OpenMetrics format and ignore exemplar timestamp.
+	if err := GatherAndCompareWithOptions(reg, strings.NewReader(expected), WithFormat(omFmt), WithIgnoreExemplarTimestamps()); err != nil {
+		t.Fatalf("unexpected GatherAndCompareWithOptions failure: %v", err)
+	}
+
+	// Compare with mismatched exemplar label should fail.
+	mismatched := `# HELP my_counter Some counter with exemplar
+# TYPE my_counter counter
+my_counter_total 1.0 # {trace_id="wrong"} 1.0
+# EOF
+`
+	if err := GatherAndCompareWithOptions(reg, strings.NewReader(mismatched), WithFormat(omFmt), WithIgnoreExemplarTimestamps()); err == nil {
+		t.Fatal("expected failure due to mismatched exemplar, got nil")
+	}
+
+	// Test CollectAndCompareWithOptions with exemplar.
+	c := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "collected_total",
+		Help: "A collected counter with exemplar",
+	})
+	c.(prometheus.ExemplarAdder).AddWithExemplar(42, prometheus.Labels{"span_id": "xyz"})
+
+	expectedCollected := `# HELP collected A collected counter with exemplar
+# TYPE collected counter
+collected_total 42.0 # {span_id="xyz"} 42.0
+# EOF
+`
+	if err := CollectAndCompareWithOptions(c, strings.NewReader(expectedCollected), WithFormat(omFmt), WithIgnoreExemplarTimestamps()); err != nil {
+		t.Fatalf("unexpected CollectAndCompareWithOptions failure: %v", err)
+	}
+
+	// Test WithMetricNames filtering with format option.
+	other := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "other_counter_total",
+		Help: "Other counter",
+	})
+	other.Inc()
+	if err := reg.Register(other); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := GatherAndCompareWithOptions(reg, strings.NewReader(expected), WithFormat(omFmt), WithIgnoreExemplarTimestamps(), WithMetricNames("my_counter_total")); err != nil {
+		t.Fatalf("unexpected GatherAndCompareWithOptions with metric filter failure: %v", err)
+	}
+
+	// Test Histogram with exemplar and WithIgnoreExemplarTimestamps.
+	hist := prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "my_hist",
+		Help:    "A histogram",
+		Buckets: []float64{1, 5, 10},
+	})
+	hist.(prometheus.ExemplarObserver).ObserveWithExemplar(2.5, prometheus.Labels{"trace_id": "xyz"})
+
+	expectedHist := `# HELP my_hist A histogram
+# TYPE my_hist histogram
+my_hist_bucket{le="1.0"} 0
+my_hist_bucket{le="5.0"} 1 # {trace_id="xyz"} 2.5
+my_hist_bucket{le="10.0"} 1
+my_hist_bucket{le="+Inf"} 1
+my_hist_sum 2.5
+my_hist_count 1
+# EOF
+`
+	if err := CollectAndCompareWithOptions(hist, strings.NewReader(expectedHist), WithFormat(omFmt), WithIgnoreExemplarTimestamps()); err != nil {
+		t.Fatalf("unexpected CollectAndCompareWithOptions histogram failure: %v", err)
+	}
+
+	// Test exemplar with explicit timestamp matching.
+	collectorWithTimestamp := &fixedExemplarCollector{
+		desc: prometheus.NewDesc("ts_metric_total", "A counter with timestamp", nil, nil),
+	}
+	expectedWithTimestamp := `# HELP ts_metric A counter with timestamp
+# TYPE ts_metric counter
+ts_metric_total 1.0 # {trace_id="fixed"} 1.0 1600000000.000
+# EOF
+`
+	if err := CollectAndCompareWithOptions(collectorWithTimestamp, strings.NewReader(expectedWithTimestamp), WithFormat(omFmt)); err != nil {
+		t.Fatalf("unexpected CollectAndCompareWithOptions with timestamp failure: %v", err)
+	}
+
+	expectedWrongTimestamp := `# HELP ts_metric A counter with timestamp
+# TYPE ts_metric counter
+ts_metric_total 1.0 # {trace_id="fixed"} 1.0 1700000000.000
+# EOF
+`
+	if err := CollectAndCompareWithOptions(collectorWithTimestamp, strings.NewReader(expectedWrongTimestamp), WithFormat(omFmt)); err == nil {
+		t.Fatal("expected CollectAndCompareWithOptions to fail due to timestamp mismatch, got nil")
+	}
+
+	// Test TransactionalGatherAndCompareWithOptions.
+	txGatherer := prometheus.ToTransactionalGatherer(reg)
+	if err := TransactionalGatherAndCompareWithOptions(txGatherer, strings.NewReader(expected), WithFormat(omFmt), WithIgnoreExemplarTimestamps(), WithMetricNames("my_counter_total")); err != nil {
+		t.Fatalf("unexpected TransactionalGatherAndCompareWithOptions failure: %v", err)
+	}
+}
+
+type fixedExemplarCollector struct {
+	desc *prometheus.Desc
+}
+
+func (c *fixedExemplarCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+func (c *fixedExemplarCollector) Collect(ch chan<- prometheus.Metric) {
+	ch <- &fixedExemplarMetric{desc: c.desc}
+}
+
+type fixedExemplarMetric struct {
+	desc *prometheus.Desc
+}
+
+func (m *fixedExemplarMetric) Desc() *prometheus.Desc { return m.desc }
+
+func (m *fixedExemplarMetric) Write(out *dto.Metric) error {
+	val := 1.0
+	out.Counter = &dto.Counter{
+		Value: &val,
+		Exemplar: &dto.Exemplar{
+			Label: []*dto.LabelPair{
+				{Name: new("trace_id"), Value: new("fixed")},
+			},
+			Value:     new(1.0),
+			Timestamp: timestamppb.New(time.Unix(1600000000, 0)),
+		},
+	}
+	return nil
+}
+
+func TestGatherAndCompareWithOptions_EdgeCases(t *testing.T) {
+	omFmt, err := expfmt.NewOpenMetricsFormat("1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("ignore exemplar timestamps does not mutate retained metrics", func(t *testing.T) {
+		ts := timestamppb.New(time.Unix(1600000000, 0))
+		retained := []*dto.MetricFamily{
+			{
+				Name: new("retained_counter_total"),
+				Help: new("Retained counter"),
+				Type: dto.MetricType_COUNTER.Enum(),
+				Metric: []*dto.Metric{
+					{
+						Counter: &dto.Counter{
+							Value: new(1.0),
+							Exemplar: &dto.Exemplar{
+								Label:     []*dto.LabelPair{{Name: new("trace_id"), Value: new("abc")}},
+								Value:     new(1.0),
+								Timestamp: ts,
+							},
+						},
+					},
+				},
+			},
+		}
+		g := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+			return retained, nil
+		})
+		expected := `# HELP retained_counter Retained counter
+# TYPE retained_counter counter
+retained_counter_total 1.0 # {trace_id="abc"} 1.0
+# EOF
+`
+		if err := GatherAndCompareWithOptions(g, strings.NewReader(expected), WithFormat(omFmt), WithIgnoreExemplarTimestamps()); err != nil {
+			t.Fatalf("unexpected failure: %v", err)
+		}
+		if gotTS := retained[0].Metric[0].Counter.Exemplar.Timestamp; gotTS == nil || gotTS.GetSeconds() != 1600000000 {
+			t.Fatalf("retained exemplar timestamp was mutated: %v", gotTS)
+		}
+	})
+
+	t.Run("reordered decoded metric and exemplar labels", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		cv := prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "reordered_total",
+			Help: "Reordered labels",
+		}, []string{"a", "b"})
+		if err := reg.Register(cv); err != nil {
+			t.Fatal(err)
+		}
+		cv.WithLabelValues("1", "2").(prometheus.ExemplarAdder).AddWithExemplar(1, prometheus.Labels{"x": "1", "y": "2"})
+
+		expected := `# HELP reordered Reordered labels
+# TYPE reordered counter
+reordered_total{b="2",a="1"} 1.0 # {y="2",x="1"} 1.0
+# EOF
+`
+		if err := GatherAndCompareWithOptions(reg, strings.NewReader(expected), WithFormat(omFmt), WithIgnoreExemplarTimestamps()); err != nil {
+			t.Fatalf("expected reordered labels to match: %v", err)
+		}
+	})
+
+	t.Run("empty non-nil metricNames selects zero metrics", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		c := prometheus.NewCounter(prometheus.CounterOpts{Name: "present_total", Help: "Present"})
+		c.Inc()
+		if err := reg.Register(c); err != nil {
+			t.Fatal(err)
+		}
+		empty := []string{}
+		if err := GatherAndCompare(reg, strings.NewReader(""), empty...); err != nil {
+			t.Fatalf("GatherAndCompare with empty slice failed: %v", err)
+		}
+		if err := CollectAndCompare(c, strings.NewReader(""), empty...); err != nil {
+			t.Fatalf("CollectAndCompare with empty slice failed: %v", err)
+		}
+		if err := TransactionalGatherAndCompare(prometheus.ToTransactionalGatherer(reg), strings.NewReader(""), empty...); err != nil {
+			t.Fatalf("TransactionalGatherAndCompare with empty slice failed: %v", err)
+		}
+		if err := GatherAndCompareWithOptions(reg, strings.NewReader(""), WithMetricNames(empty...)); err != nil {
+			t.Fatalf("GatherAndCompareWithOptions with empty slice failed: %v", err)
+		}
+		// Ensure non-empty expectation fails when empty filter is given.
+		nonEmpty := `# HELP present Present
+# TYPE present counter
+present_total 1
+`
+		if err := GatherAndCompare(reg, strings.NewReader(nonEmpty), empty...); err != nil {
+			t.Fatalf("GatherAndCompare filters both sides to zero metrics: %v", err)
+		}
+		if err := GatherAndCompare(reg, strings.NewReader("# HELP present_total Present\n# TYPE present_total counter\npresent_total 1\n# HELP extra_total Extra\n# TYPE extra_total counter\nextra_total 1\n"), "present_total"); err != nil {
+			t.Fatalf("GatherAndCompare with explicit metric filter failed: %v", err)
+		}
+	})
+
+	t.Run("unknown format returns error instead of panicking", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		if err := GatherAndCompareWithOptions(reg, strings.NewReader(""), WithFormat(expfmt.FmtUnknown)); err == nil {
+			t.Fatal("expected error for FmtUnknown, got nil")
+		}
+		if err := GatherAndCompareWithOptions(reg, strings.NewReader(""), WithFormat(expfmt.Format("application/x-invalid"))); err == nil {
+			t.Fatal("expected error for invalid format, got nil")
+		}
+	})
+
+	t.Run("utf8 metric name filtering matches escaped OpenMetrics exposition", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		c := prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "foo.bar",
+			Help: "UTF-8 counter",
+		})
+		c.Inc()
+		if err := reg.Register(c); err != nil {
+			t.Fatal(err)
+		}
+		formatted, err := GatherAndFormat(reg, expfmt.TypeOpenMetrics, "foo.bar")
+		if err != nil {
+			t.Fatalf("GatherAndFormat failed: %v", err)
+		}
+		if err := GatherAndCompareWithOptions(reg, bytes.NewReader(formatted), WithFormat(omFmt), WithMetricNames("foo.bar")); err != nil {
+			t.Fatalf("expected UTF-8 metric filter to match its own exposition: %v", err)
+		}
+
+		utf8Fmt := omFmt.WithEscapingScheme(model.NoEscaping)
+		utf8Exposition := `# HELP "foo.bar" UTF-8 counter
+# TYPE "foo.bar" unknown
+{"foo.bar"} 1.0
+# EOF
+`
+		if err := GatherAndCompareWithOptions(reg, strings.NewReader(utf8Exposition), WithFormat(utf8Fmt), WithMetricNames("foo.bar")); err != nil {
+			t.Fatalf("expected allow-utf-8 metric filter to match its own exposition: %v", err)
+		}
+	})
+
+	t.Run("empty-label exemplar presence and value are compared", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		c := prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "empty_ex_total",
+			Help: "Empty exemplar",
+		})
+		c.Inc()
+		if err := reg.Register(c); err != nil {
+			t.Fatal(err)
+		}
+		// Fixture has an empty-label exemplar, gathered counter has none.
+		withEmptyEx := `# HELP empty_ex Empty exemplar
+# TYPE empty_ex counter
+empty_ex_total 1.0 # {} 1.0
+# EOF
+`
+		if err := GatherAndCompareWithOptions(reg, strings.NewReader(withEmptyEx), WithFormat(omFmt)); err == nil {
+			t.Fatal("expected mismatch when fixture has empty-label exemplar and gathered metric does not")
+		}
+
+		// Both have empty-label exemplar with matching value.
+		c.(prometheus.ExemplarAdder).AddWithExemplar(1, prometheus.Labels{})
+		bothEmptyEx := `# HELP empty_ex Empty exemplar
+# TYPE empty_ex counter
+empty_ex_total 2.0 # {} 1.0
+# EOF
+`
+		if err := GatherAndCompareWithOptions(reg, strings.NewReader(bothEmptyEx), WithFormat(omFmt), WithIgnoreExemplarTimestamps()); err != nil {
+			t.Fatalf("expected matching empty-label exemplars to pass: %v", err)
+		}
+	})
+
+	t.Run("sub-microsecond exemplar timestamp mismatch is detected", func(t *testing.T) {
+		g := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+			return []*dto.MetricFamily{
+				{
+					Name: new("nano_ex_total"),
+					Help: new("Nano exemplar"),
+					Type: dto.MetricType_COUNTER.Enum(),
+					Metric: []*dto.Metric{
+						{
+							Counter: &dto.Counter{
+								Value: new(1.0),
+								Exemplar: &dto.Exemplar{
+									Label:     []*dto.LabelPair{{Name: new("trace_id"), Value: new("t")}},
+									Value:     new(1.0),
+									Timestamp: timestamppb.New(time.Unix(1600000000, 1)),
+								},
+							},
+						},
+					},
+				},
+			}, nil
+		})
+		sameTS := `# HELP nano_ex Nano exemplar
+# TYPE nano_ex counter
+nano_ex_total 1.0 # {trace_id="t"} 1.0 1600000000.000000001
+# EOF
+`
+		if err := GatherAndCompareWithOptions(g, strings.NewReader(sameTS), WithFormat(omFmt)); err != nil {
+			t.Fatalf("expected identical nanosecond timestamp to pass: %v", err)
+		}
+		diffTS := `# HELP nano_ex Nano exemplar
+# TYPE nano_ex counter
+nano_ex_total 1.0 # {trace_id="t"} 1.0 1600000000.000000002
+# EOF
+`
+		if err := GatherAndCompareWithOptions(g, strings.NewReader(diffTS), WithFormat(omFmt)); err == nil {
+			t.Fatal("expected nanosecond exemplar timestamp mismatch to fail")
+		}
+	})
+
+	t.Run("omitted Help preserved for non-text decoders", func(t *testing.T) {
+		noHelp := []*dto.MetricFamily{
+			{
+				Name: new("no_help_total"),
+				Type: dto.MetricType_COUNTER.Enum(),
+				Metric: []*dto.Metric{
+					{Counter: &dto.Counter{Value: new(1.0)}},
+				},
+			},
+		}
+		g := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+			return noHelp, nil
+		})
+
+		var pbBuf bytes.Buffer
+		enc := expfmt.NewEncoder(&pbBuf, expfmt.NewFormat(expfmt.TypeProtoDelim))
+		if err := enc.Encode(noHelp[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := GatherAndCompareWithOptions(g, bytes.NewReader(pbBuf.Bytes()), WithFormat(expfmt.NewFormat(expfmt.TypeProtoDelim))); err != nil {
+			t.Fatalf("expected delimited protobuf without Help to match itself: %v", err)
+		}
+
+		var omBuf bytes.Buffer
+		omEnc := expfmt.NewEncoder(&omBuf, omFmt)
+		if err := omEnc.Encode(noHelp[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := omEnc.(expfmt.Closer).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := GatherAndCompareWithOptions(g, bytes.NewReader(omBuf.Bytes()), WithFormat(omFmt)); err != nil {
+			t.Fatalf("expected OpenMetrics without Help to match itself: %v", err)
+		}
+	})
+}
+
+// Native histogram exemplars cannot be represented in OpenMetrics 1.0 text,
+// so expected metrics parsed from OpenMetrics never carry them. Comparing
+// counts against an empty expected list would reject valid histograms.
+func TestCompareOpenMetricsExemplarsNativeHistogram(t *testing.T) {
+	newFamily := func(withNativeExemplar bool) []*dto.MetricFamily {
+		m := &dto.Metric{Histogram: &dto.Histogram{SampleCount: new(uint64(1)), SampleSum: new(2.5)}}
+		if withNativeExemplar {
+			m.Histogram.Exemplars = []*dto.Exemplar{{
+				Label: []*dto.LabelPair{{Name: new("trace_id"), Value: new("xyz")}},
+				Value: new(2.5),
+			}}
+		}
+		return []*dto.MetricFamily{{
+			Name:   new("my_hist"),
+			Help:   new("A histogram"),
+			Type:   dto.MetricType_HISTOGRAM.Enum(),
+			Metric: []*dto.Metric{m},
+		}}
+	}
+	if err := compareOpenMetricsExemplars(newFamily(true), newFamily(false), model.NoEscaping, true); err != nil {
+		t.Fatalf("expected native histogram exemplars to be skipped when expected list is empty, got: %v", err)
+	}
+	if err := compareOpenMetricsExemplars(newFamily(false), newFamily(true), model.NoEscaping, true); err == nil {
+		t.Fatal("expected exemplar presence mismatch when expected carries a native exemplar and got does not, got nil")
 	}
 }

@@ -41,9 +41,11 @@ package testutil
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 
@@ -51,6 +53,8 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/internal"
@@ -190,17 +194,66 @@ func ScrapeAndCompare(url string, expected io.Reader, metricNames ...string) err
 	return compareMetricFamilies(scraped, wanted, metricNames...)
 }
 
+// CompareOption allows configuring metric comparison behavior.
+type CompareOption func(*compareOptions)
+
+type compareOptions struct {
+	metricNames              []string
+	filterMetricNames        bool
+	format                   expfmt.Format
+	ignoreExemplarTimestamps bool
+}
+
+// WithMetricNames configures comparison to only consider metrics with the given names.
+func WithMetricNames(metricNames ...string) CompareOption {
+	return func(o *compareOptions) {
+		o.filterMetricNames = true
+		o.metricNames = append(o.metricNames, metricNames...)
+	}
+}
+
+// WithFormat configures the exposition format used to parse the expected output
+// and format the compared metric families (e.g. OpenMetrics for exemplar testing).
+func WithFormat(format expfmt.Format) CompareOption {
+	return func(o *compareOptions) {
+		o.format = format
+	}
+}
+
+// WithIgnoreExemplarTimestamps configures comparison to ignore timestamps on exemplars.
+func WithIgnoreExemplarTimestamps() CompareOption {
+	return func(o *compareOptions) {
+		o.ignoreExemplarTimestamps = true
+	}
+}
+
+// CollectAndCompareWithOptions collects all metrics from the provided Collector and compares
+// it to an expected output read from the provided Reader, configured with CompareOption(s).
+func CollectAndCompareWithOptions(c prometheus.Collector, expected io.Reader, opts ...CompareOption) error {
+	reg := prometheus.NewPedanticRegistry()
+	if err := reg.Register(c); err != nil {
+		return fmt.Errorf("registering collector failed: %w", err)
+	}
+	return GatherAndCompareWithOptions(reg, expected, opts...)
+}
+
 // CollectAndCompare collects the metrics identified by `metricNames` and compares them in the Prometheus text
 // exposition format to the data read from expected.
 //
 // NOTE: Be mindful of accidental discrepancies between expected and metricNames; metricNames filter
 // both expected and collected metrics. See https://github.com/prometheus/client_golang/issues/1351.
 func CollectAndCompare(c prometheus.Collector, expected io.Reader, metricNames ...string) error {
-	reg := prometheus.NewPedanticRegistry()
-	if err := reg.Register(c); err != nil {
-		return fmt.Errorf("registering collector failed: %w", err)
+	var opts []CompareOption
+	if metricNames != nil {
+		opts = append(opts, WithMetricNames(metricNames...))
 	}
-	return GatherAndCompare(reg, expected, metricNames...)
+	return CollectAndCompareWithOptions(c, expected, opts...)
+}
+
+// GatherAndCompareWithOptions gathers all metrics from the provided Gatherer and compares
+// it to an expected output read from the provided Reader, configured with CompareOption(s).
+func GatherAndCompareWithOptions(g prometheus.Gatherer, expected io.Reader, opts ...CompareOption) error {
+	return TransactionalGatherAndCompareWithOptions(prometheus.ToTransactionalGatherer(g), expected, opts...)
 }
 
 // GatherAndCompare gathers all metrics from the provided Gatherer and compares
@@ -211,7 +264,36 @@ func CollectAndCompare(c prometheus.Collector, expected io.Reader, metricNames .
 // NOTE: Be mindful of accidental discrepancies between expected and metricNames; metricNames filter
 // both expected and gathered metrics. See https://github.com/prometheus/client_golang/issues/1351.
 func GatherAndCompare(g prometheus.Gatherer, expected io.Reader, metricNames ...string) error {
-	return TransactionalGatherAndCompare(prometheus.ToTransactionalGatherer(g), expected, metricNames...)
+	var opts []CompareOption
+	if metricNames != nil {
+		opts = append(opts, WithMetricNames(metricNames...))
+	}
+	return GatherAndCompareWithOptions(g, expected, opts...)
+}
+
+// TransactionalGatherAndCompareWithOptions gathers all metrics from the provided TransactionalGatherer
+// and compares it to an expected output read from the provided Reader, configured with CompareOption(s).
+func TransactionalGatherAndCompareWithOptions(g prometheus.TransactionalGatherer, expected io.Reader, opts ...CompareOption) error {
+	var options compareOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	if options.format != "" && options.format.FormatType() == expfmt.TypeUnknown {
+		return fmt.Errorf("unsupported exposition format %q", options.format)
+	}
+
+	got, done, err := g.Gather()
+	defer done()
+	if err != nil {
+		return fmt.Errorf("gathering metrics failed: %w", err)
+	}
+
+	wanted, err := convertReaderToMetricFamilyWithOptions(expected, options.format)
+	if err != nil {
+		return err
+	}
+
+	return compareMetricFamiliesWithOptions(got, wanted, options)
 }
 
 // TransactionalGatherAndCompare gathers all metrics from the provided Gatherer and compares
@@ -222,18 +304,11 @@ func GatherAndCompare(g prometheus.Gatherer, expected io.Reader, metricNames ...
 // NOTE: Be mindful of accidental discrepancies between expected and metricNames; metricNames filter
 // both expected and gathered metrics. See https://github.com/prometheus/client_golang/issues/1351.
 func TransactionalGatherAndCompare(g prometheus.TransactionalGatherer, expected io.Reader, metricNames ...string) error {
-	got, done, err := g.Gather()
-	defer done()
-	if err != nil {
-		return fmt.Errorf("gathering metrics failed: %w", err)
+	var opts []CompareOption
+	if metricNames != nil {
+		opts = append(opts, WithMetricNames(metricNames...))
 	}
-
-	wanted, err := convertReaderToMetricFamily(expected)
-	if err != nil {
-		return err
-	}
-
-	return compareMetricFamilies(got, wanted, metricNames...)
+	return TransactionalGatherAndCompareWithOptions(g, expected, opts...)
 }
 
 // CollectAndFormat collects the metrics identified by `metricNames` and returns them in the given format.
@@ -281,62 +356,312 @@ func GatherAndFormat(g prometheus.Gatherer, format expfmt.FormatType, metricName
 // convertReaderToMetricFamily would read from a io.Reader object and convert it to a slice of
 // dto.MetricFamily.
 func convertReaderToMetricFamily(reader io.Reader) ([]*dto.MetricFamily, error) {
-	tp := expfmt.NewTextParser(model.UTF8Validation)
-	notNormalized, err := tp.TextToMetricFamilies(reader)
-	if err != nil {
-		return nil, fmt.Errorf("converting reader to metric families failed: %w", err)
+	return convertReaderToMetricFamilyWithOptions(reader, "")
+}
+
+func convertReaderToMetricFamilyWithOptions(reader io.Reader, format expfmt.Format) ([]*dto.MetricFamily, error) {
+	if format == "" || format.FormatType() == expfmt.TypeTextPlain {
+		tp := expfmt.NewTextParser(model.UTF8Validation)
+		notNormalized, err := tp.TextToMetricFamilies(reader)
+		if err != nil {
+			return nil, fmt.Errorf("converting reader to metric families failed: %w", err)
+		}
+
+		// The text protocol handles empty help fields inconsistently. When
+		// encoding, any non-nil value, include the empty string, produces a
+		// "# HELP" line. But when decoding, the help field is only set to a
+		// non-nil value if the "# HELP" line contains a non-empty value.
+		//
+		// Because metrics in a registry always have non-nil help fields, populate
+		// any nil help fields in the parsed metrics with the empty string so that
+		// when we compare text encodings, the results are consistent.
+		for _, metric := range notNormalized {
+			if metric.Help == nil {
+				metric.Help = new("")
+			}
+		}
+
+		return internal.NormalizeMetricFamilies(notNormalized), nil
 	}
 
-	// The text protocol handles empty help fields inconsistently. When
-	// encoding, any non-nil value, include the empty string, produces a
-	// "# HELP" line. But when decoding, the help field is only set to a
-	// non-nil value if the "# HELP" line contains a non-empty value.
-	//
-	// Because metrics in a registry always have non-nil help fields, populate
-	// any nil help fields in the parsed metrics with the empty string so that
-	// when we compare text encodings, the results are consistent.
-	for _, metric := range notNormalized {
-		if metric.Help == nil {
-			metric.Help = new("")
+	decoder := expfmt.NewDecoder(reader, format)
+	byName := make(map[string]*dto.MetricFamily)
+	for {
+		var mf dto.MetricFamily
+		err := decoder.Decode(&mf)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("converting reader to metric families failed: %w", err)
+		}
+		if existing, ok := byName[mf.GetName()]; ok {
+			existing.Metric = append(existing.Metric, mf.Metric...)
+		} else {
+			byName[mf.GetName()] = &mf
 		}
 	}
 
-	return internal.NormalizeMetricFamilies(notNormalized), nil
+	sortMetricFamilyLabels(byName)
+	return internal.NormalizeMetricFamilies(byName), nil
 }
 
 // compareMetricFamilies would compare 2 slices of metric families, and optionally filters both of
 // them to the `metricNames` provided.
 func compareMetricFamilies(got, expected []*dto.MetricFamily, metricNames ...string) error {
+	var opts compareOptions
 	if metricNames != nil {
-		got = filterMetrics(got, metricNames)
-		expected = filterMetrics(expected, metricNames)
+		opts.filterMetricNames = true
+		opts.metricNames = metricNames
 	}
-
-	return compare(got, expected)
+	return compareMetricFamiliesWithOptions(got, expected, opts)
 }
 
-// compare encodes both provided slices of metric families into the text format,
+func compareMetricFamiliesWithOptions(got, expected []*dto.MetricFamily, options compareOptions) error {
+	if options.filterMetricNames {
+		got = filterMetrics(got, options.metricNames)
+		expectedNames := options.metricNames
+		if options.format != "" {
+			scheme := options.format.ToEscapingScheme()
+			expectedNames = make([]string, len(options.metricNames))
+			for i, name := range options.metricNames {
+				expectedNames[i] = model.EscapeName(name, scheme)
+			}
+		}
+		expected = filterMetrics(expected, expectedNames)
+	}
+
+	return compareWithOptions(got, expected, options)
+}
+
+// compareWithOptions encodes both provided slices of metric families into the configured format,
 // compares their string message, and returns an error if they do not match.
-// The error contains the encoded text of both the desired and the actual
-// result.
-func compare(got, want []*dto.MetricFamily) error {
+// The error contains the encoded text of both the desired and the actual result.
+func compareWithOptions(got, want []*dto.MetricFamily, options compareOptions) error {
+	if options.format != "" && options.format.FormatType() == expfmt.TypeUnknown {
+		return fmt.Errorf("unsupported exposition format %q", options.format)
+	}
+	format := options.format
+	if format == "" {
+		format = expfmt.NewFormat(expfmt.TypeTextPlain).WithEscapingScheme(model.NoEscaping)
+	}
+
+	if options.ignoreExemplarTimestamps {
+		got = stripExemplarTimestamps(got)
+		want = stripExemplarTimestamps(want)
+	}
+
 	var gotBuf, wantBuf bytes.Buffer
-	enc := expfmt.NewEncoder(&gotBuf, expfmt.NewFormat(expfmt.TypeTextPlain).WithEscapingScheme(model.NoEscaping))
+	enc := expfmt.NewEncoder(&gotBuf, format)
 	for _, mf := range got {
 		if err := enc.Encode(mf); err != nil {
 			return fmt.Errorf("encoding gathered metrics failed: %w", err)
 		}
 	}
-	enc = expfmt.NewEncoder(&wantBuf, expfmt.NewFormat(expfmt.TypeTextPlain).WithEscapingScheme(model.NoEscaping))
+	if closer, ok := enc.(expfmt.Closer); ok {
+		if err := closer.Close(); err != nil {
+			return fmt.Errorf("finalizing gathered metrics failed: %w", err)
+		}
+	}
+
+	enc = expfmt.NewEncoder(&wantBuf, format)
 	for _, mf := range want {
 		if err := enc.Encode(mf); err != nil {
 			return fmt.Errorf("encoding expected metrics failed: %w", err)
 		}
 	}
+	if closer, ok := enc.(expfmt.Closer); ok {
+		if err := closer.Close(); err != nil {
+			return fmt.Errorf("finalizing expected metrics failed: %w", err)
+		}
+	}
+
 	if diffErr := diff.Diff(gotBuf.String(), wantBuf.String()); diffErr != "" {
 		return errors.New(diffErr)
 	}
+	if format.FormatType() == expfmt.TypeOpenMetrics {
+		if err := compareOpenMetricsExemplars(got, want, format.ToEscapingScheme(), options.ignoreExemplarTimestamps); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func sortLabelPairs(labels []*dto.LabelPair) {
+	slices.SortFunc(labels, func(a, b *dto.LabelPair) int {
+		return cmp.Compare(a.GetName(), b.GetName())
+	})
+}
+
+func sortMetricFamilyLabels(mfs map[string]*dto.MetricFamily) {
+	for _, mf := range mfs {
+		for _, m := range mf.Metric {
+			sortLabelPairs(m.Label)
+			if m.Counter != nil && m.Counter.Exemplar != nil {
+				sortLabelPairs(m.Counter.Exemplar.Label)
+			}
+			if m.Histogram != nil {
+				for _, b := range m.Histogram.Bucket {
+					if b.Exemplar != nil {
+						sortLabelPairs(b.Exemplar.Label)
+					}
+				}
+				for _, e := range m.Histogram.Exemplars {
+					if e != nil {
+						sortLabelPairs(e.Label)
+					}
+				}
+			}
+		}
+	}
+}
+
+func stripExemplarTimestamps(mfs []*dto.MetricFamily) []*dto.MetricFamily {
+	cloned := make([]*dto.MetricFamily, 0, len(mfs))
+	for _, mf := range mfs {
+		if mf == nil {
+			continue
+		}
+		mfCopy := proto.Clone(mf).(*dto.MetricFamily)
+		for _, m := range mfCopy.Metric {
+			if m.Counter != nil && m.Counter.Exemplar != nil {
+				m.Counter.Exemplar.Timestamp = nil
+			}
+			if m.Histogram != nil {
+				for _, b := range m.Histogram.Bucket {
+					if b.Exemplar != nil {
+						b.Exemplar.Timestamp = nil
+					}
+				}
+				for _, e := range m.Histogram.Exemplars {
+					if e != nil {
+						e.Timestamp = nil
+					}
+				}
+			}
+		}
+		cloned = append(cloned, mfCopy)
+	}
+	return cloned
+}
+
+// compareOpenMetricsExemplars verifies exemplar details that expfmt's OpenMetrics
+// encoder drops or truncates in v0.73.0 (empty-label exemplars and nanosecond timestamps).
+func compareOpenMetricsExemplars(got, want []*dto.MetricFamily, scheme model.EscapingScheme, ignoreTimestamps bool) error {
+	indexByName := func(mfs []*dto.MetricFamily) map[string]*dto.MetricFamily {
+		byName := make(map[string]*dto.MetricFamily, len(mfs))
+		for _, mf := range mfs {
+			if mf == nil || len(mf.Metric) == 0 {
+				continue
+			}
+			escaped := proto.Clone(model.EscapeMetricFamily(mf, scheme)).(*dto.MetricFamily)
+			name := escaped.GetName()
+			if existing, ok := byName[name]; ok {
+				existing.Metric = append(existing.Metric, escaped.Metric...)
+			} else {
+				byName[name] = escaped
+			}
+		}
+		sortMetricFamilyLabels(byName)
+		return byName
+	}
+
+	gotMap := indexByName(got)
+	wantMap := indexByName(want)
+	gotSorted := internal.NormalizeMetricFamilies(gotMap)
+	wantSorted := internal.NormalizeMetricFamilies(wantMap)
+	if len(gotSorted) != len(wantSorted) {
+		return fmt.Errorf("metric family count mismatch: got %d, want %d", len(gotSorted), len(wantSorted))
+	}
+	for i := range gotSorted {
+		gmf, wmf := gotSorted[i], wantSorted[i]
+		if len(gmf.Metric) != len(wmf.Metric) {
+			return fmt.Errorf("metric count mismatch for %q: got %d, want %d", gmf.GetName(), len(gmf.Metric), len(wmf.Metric))
+		}
+		for j := range gmf.Metric {
+			gm, wm := gmf.Metric[j], wmf.Metric[j]
+			if gm.Counter != nil && wm.Counter != nil {
+				if err := compareExemplar(gmf.GetName(), "counter", gm.Counter.Exemplar, wm.Counter.Exemplar, ignoreTimestamps); err != nil {
+					return err
+				}
+			}
+			if gm.Histogram != nil && wm.Histogram != nil {
+				gotBuckets := make(map[float64]*dto.Exemplar, len(gm.Histogram.Bucket))
+				wantBuckets := make(map[float64]*dto.Exemplar, len(wm.Histogram.Bucket))
+				boundsMap := make(map[float64]struct{})
+				for _, b := range gm.Histogram.Bucket {
+					if b.Exemplar != nil {
+						gotBuckets[b.GetUpperBound()] = b.Exemplar
+						boundsMap[b.GetUpperBound()] = struct{}{}
+					}
+				}
+				for _, b := range wm.Histogram.Bucket {
+					if b.Exemplar != nil {
+						wantBuckets[b.GetUpperBound()] = b.Exemplar
+						boundsMap[b.GetUpperBound()] = struct{}{}
+					}
+				}
+				bounds := make([]float64, 0, len(boundsMap))
+				for ub := range boundsMap {
+					bounds = append(bounds, ub)
+				}
+				slices.Sort(bounds)
+				for _, ub := range bounds {
+					if err := compareExemplar(gmf.GetName(), fmt.Sprintf("bucket(le=%g)", ub), gotBuckets[ub], wantBuckets[ub], ignoreTimestamps); err != nil {
+						return err
+					}
+				}
+				// Native histogram exemplars cannot be represented in
+				// OpenMetrics 1.0 text, so an empty expected list means
+				// "not specified" rather than "none expected".
+				if len(wm.Histogram.Exemplars) > 0 {
+					if len(gm.Histogram.Exemplars) != len(wm.Histogram.Exemplars) {
+						return fmt.Errorf("native histogram exemplar count mismatch for %q: got %d, want %d", gmf.GetName(), len(gm.Histogram.Exemplars), len(wm.Histogram.Exemplars))
+					}
+					for k := range gm.Histogram.Exemplars {
+						if err := compareExemplar(gmf.GetName(), fmt.Sprintf("native[%d]", k), gm.Histogram.Exemplars[k], wm.Histogram.Exemplars[k], ignoreTimestamps); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func compareExemplar(metricName, loc string, got, want *dto.Exemplar, ignoreTimestamps bool) error {
+	if got == nil && want == nil {
+		return nil
+	}
+	if got == nil || want == nil {
+		return fmt.Errorf("exemplar presence mismatch for %s %s: got %v, want %v", metricName, loc, got != nil, want != nil)
+	}
+	if gotVal, wantVal := got.GetValue(), want.GetValue(); gotVal != wantVal && !(math.IsNaN(gotVal) && math.IsNaN(wantVal)) {
+		return fmt.Errorf("exemplar value mismatch for %s %s: got %v, want %v", metricName, loc, gotVal, wantVal)
+	}
+	if len(got.Label) != len(want.Label) {
+		return fmt.Errorf("exemplar label count mismatch for %s %s: got %d, want %d", metricName, loc, len(got.Label), len(want.Label))
+	}
+	for i := range got.Label {
+		if got.Label[i].GetName() != want.Label[i].GetName() || got.Label[i].GetValue() != want.Label[i].GetValue() {
+			return fmt.Errorf("exemplar label mismatch for %s %s: got %s=%q, want %s=%q", metricName, loc, got.Label[i].GetName(), got.Label[i].GetValue(), want.Label[i].GetName(), want.Label[i].GetValue())
+		}
+	}
+	if !ignoreTimestamps && !timestampsEqual(got.Timestamp, want.Timestamp) {
+		return fmt.Errorf("exemplar timestamp mismatch for %s %s: got %v, want %v", metricName, loc, got.Timestamp, want.Timestamp)
+	}
+	return nil
+}
+
+func timestampsEqual(a, b *timestamppb.Timestamp) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.GetSeconds() == b.GetSeconds() && a.GetNanos() == b.GetNanos()
 }
 
 func filterMetrics(metrics []*dto.MetricFamily, names []string) []*dto.MetricFamily {
