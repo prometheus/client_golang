@@ -709,16 +709,16 @@ func (h *writeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeResponse = NewWriteResponse()
 	}
 
-	// Set any necessary response headers.
-	writeResponse.writeHeaders(msgType, w)
-
 	if storeErr != nil {
 		// A storage error must never be reported as success, otherwise the
 		// sender drops the data. NewWriteResponse defaults to 204, so any
-		// non-error status is replaced.
+		// non-error status is replaced before writing headers so that
+		// shouldWriteStatsHeaders sees the final status code (for example,
+		// replacing 202 Accepted with 500 still emits PRW 2.0 written headers).
 		if writeResponse.statusCode < 400 {
 			writeResponse.SetStatusCode(http.StatusInternalServerError)
 		}
+		writeResponse.writeHeaders(msgType, w)
 		if writeResponse.statusCode/100 == 5 { // 5xx
 			h.opts.logger.Error("Error while storing the remote write request", "err", storeErr)
 		}
@@ -728,5 +728,7 @@ func (h *writeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if writeResponse.statusCode == 0 {
 		writeResponse.SetStatusCode(http.StatusNoContent)
 	}
+	// Set any necessary response headers.
+	writeResponse.writeHeaders(msgType, w)
 	w.WriteHeader(writeResponse.statusCode)
 }
