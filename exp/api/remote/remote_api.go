@@ -382,7 +382,7 @@ func (r *API) attemptWrite(ctx context.Context, compr Compression, msgType Write
 
 	rs := WriteResponseStats{}
 	if msgType == WriteV2MessageType {
-		rs, err = parseWriteResponseStats(resp)
+		rs, err = ParseWriteResponseStats(resp)
 		if err != nil {
 			r.opts.logger.Warn("parsing rw write statistics failed; partial or no stats", "err", err)
 		}

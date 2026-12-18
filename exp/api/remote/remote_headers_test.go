@@ -634,7 +634,7 @@ func TestParseWriteResponseStats(t *testing.T) {
 				writtenExemplarsHeader:  []string{"7"},
 			},
 		}
-		stats, err := parseWriteResponseStats(resp)
+		stats, err := ParseWriteResponseStats(resp)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -652,7 +652,7 @@ func TestParseWriteResponseStats(t *testing.T) {
 				writtenSamplesHeader: []string{"20"},
 			},
 		}
-		stats, err := parseWriteResponseStats(resp)
+		stats, err := ParseWriteResponseStats(resp)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -670,7 +670,7 @@ func TestParseWriteResponseStats(t *testing.T) {
 				"Content-Type": []string{"application/json"},
 			},
 		}
-		stats, err := parseWriteResponseStats(resp)
+		stats, err := ParseWriteResponseStats(resp)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -688,7 +688,7 @@ func TestParseWriteResponseStats(t *testing.T) {
 				writtenSamplesHeader: []string{"not-a-number"},
 			},
 		}
-		stats, err := parseWriteResponseStats(resp)
+		stats, err := ParseWriteResponseStats(resp)
 		if err == nil {
 			t.Fatal("expected error for non-integer header value, got nil")
 		}
@@ -707,7 +707,7 @@ func TestParseWriteResponseStats(t *testing.T) {
 				writtenHistogramsHeader: []string{"13"},
 			},
 		}
-		stats, err := parseWriteResponseStats(resp)
+		stats, err := ParseWriteResponseStats(resp)
 		if err == nil {
 			t.Fatal("expected error for non-integer header value, got nil")
 		}
@@ -760,7 +760,7 @@ func TestParseWriteResponseStats(t *testing.T) {
 				resp := &http.Response{
 					Header: tc.header,
 				}
-				stats, err := parseWriteResponseStats(resp)
+				stats, err := ParseWriteResponseStats(resp)
 				if err == nil {
 					t.Fatal("expected error for negative header value, got nil")
 				}
@@ -781,7 +781,7 @@ func TestParseWriteResponseStats(t *testing.T) {
 				writtenHistogramsHeader: []string{"13"},
 			},
 		}
-		stats, err := parseWriteResponseStats(resp)
+		stats, err := ParseWriteResponseStats(resp)
 		if err == nil {
 			t.Fatal("expected error for negative header value, got nil")
 		}
