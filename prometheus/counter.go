@@ -16,6 +16,7 @@ package prometheus
 import (
 	"errors"
 	"math"
+	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -140,11 +141,20 @@ func (c *counter) Add(v float64) {
 		return
 	}
 
+	// The CAS loop is kept inline (rather than shared via atomicAddFloat)
+	// so that the uncontended path stays as cheap as possible and retries
+	// never leave the hot loop. Only after casContentionThreshold
+	// consecutive failures do we yield the processor.
+	var attempts int
 	for {
 		oldBits := atomic.LoadUint64(&c.valBits)
 		newBits := math.Float64bits(math.Float64frombits(oldBits) + v)
 		if atomic.CompareAndSwapUint64(&c.valBits, oldBits, newBits) {
 			return
+		}
+		attempts++
+		if attempts >= casContentionThreshold {
+			runtime.Gosched()
 		}
 	}
 }
