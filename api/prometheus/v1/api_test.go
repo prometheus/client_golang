@@ -1645,6 +1645,59 @@ func (c *testClient) Do(ctx context.Context, req *http.Request) (*http.Response,
 	return resp, b, nil
 }
 
+func TestFormatTime(t *testing.T) {
+	tests := []struct {
+		name string
+		in   time.Time
+		want string
+	}{
+		// Literals on purpose: they pin the bounds to what the server accepts.
+		{
+			name: "zero value",
+			in:   time.Unix(0, 0).UTC(),
+			want: "0",
+		},
+		{
+			name: "fractional seconds",
+			in:   time.Unix(1500, 500000000).UTC(),
+			want: "1500.5",
+		},
+		{
+			name: "model.Earliest clamps to MinTime, see #951",
+			in:   model.Earliest.Time(),
+			want: "-9223309901257974",
+		},
+		{
+			name: "model.Latest clamps to MaxTime, see #951",
+			in:   model.Latest.Time(),
+			want: "9223309901257974",
+		},
+		{
+			name: "just before MinTime still clamps",
+			in:   MinTime.Add(-time.Second),
+			want: "-9223309901257974",
+		},
+		{
+			name: "just after MaxTime still clamps",
+			in:   MaxTime.Add(time.Second),
+			want: "9223309901257974",
+		},
+		{
+			name: "MinTime itself is unaffected",
+			in:   MinTime,
+			want: "-9223309901257974",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatTime(tc.in)
+			if got != tc.want {
+				t.Fatalf("formatTime() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAddOptionalURLParamsDurations(t *testing.T) {
 	tests := []struct {
 		name string
