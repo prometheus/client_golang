@@ -1660,6 +1660,79 @@ func TestNativeHistogramExemplar(t *testing.T) {
 			compareNativeExemplarValues(t, h.nativeExemplars.exemplars, tc.expectedValues)
 		})
 	}
+
+	// Test that the closest pair is found for values of any sign. The
+	// initial values are observed in the given order, one millisecond
+	// apart, so the first one is the oldest.
+	signTCs := []struct {
+		name           string
+		initial        []float64
+		add            float64
+		expectedValues []float64
+	}{
+		{
+			name:           "positive values, replace the older value of the closest pair",
+			initial:        []float64{10, 50, 70},
+			add:            60,
+			expectedValues: []float64{10, 50, 60},
+		},
+		{
+			name:           "negative values, mirror of the positive case",
+			initial:        []float64{-10, -50, -70},
+			add:            -60,
+			expectedValues: []float64{-60, -50, -10},
+		},
+		{
+			name:           "keep the only negative value",
+			initial:        []float64{-10, 50, 70},
+			add:            60,
+			expectedValues: []float64{-10, 50, 60},
+		},
+		{
+			name:           "keep the only negative value next to the closest pair",
+			initial:        []float64{-10, 5, 7},
+			add:            6,
+			expectedValues: []float64{-10, 5, 6},
+		},
+		{
+			name:           "keep one negative, one zero and one positive value",
+			initial:        []float64{-10, 0, 10},
+			add:            11,
+			expectedValues: []float64{-10, 0, 11},
+		},
+		{
+			name:           "a pair of zeros is the closest pair",
+			initial:        []float64{-5, 0, 0},
+			add:            -4,
+			expectedValues: []float64{-5, -4, 0},
+		},
+		{
+			name:           "a pair of +Inf values is the closest pair",
+			initial:        []float64{1, math.Inf(1), math.Inf(1)},
+			add:            2,
+			expectedValues: []float64{1, 2, math.Inf(1)},
+		},
+	}
+
+	for _, tc := range signTCs {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHistogram(HistogramOpts{
+				Name:                        "test",
+				Help:                        "test help",
+				NativeHistogramBucketFactor: 1.1,
+				NativeHistogramMaxExemplars: len(tc.initial),
+				NativeHistogramExemplarTTL:  time.Hour,
+			}).(*histogram)
+			base := time.Now()
+			for i, v := range tc.initial {
+				h.now = func() time.Time { return base.Add(time.Duration(i) * time.Millisecond) }
+				h.ObserveWithExemplar(v, Labels{"id": "1"})
+			}
+			h.now = func() time.Time { return base.Add(time.Second) }
+			h.ObserveWithExemplar(tc.add, Labels{"id": "1"})
+			compareNativeExemplarValues(t, h.nativeExemplars.exemplars, tc.expectedValues)
+		})
+	}
 }
 
 func compareNativeExemplarValues(t *testing.T, exps []*dto.Exemplar, values []float64) {
