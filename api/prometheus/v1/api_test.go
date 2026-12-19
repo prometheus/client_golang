@@ -1615,6 +1615,7 @@ func TestFormatTime(t *testing.T) {
 		in   time.Time
 		want string
 	}{
+		// Literals on purpose: they pin the bounds to what the server accepts.
 		{
 			name: "zero value",
 			in:   time.Unix(0, 0).UTC(),
@@ -1628,27 +1629,27 @@ func TestFormatTime(t *testing.T) {
 		{
 			name: "model.Earliest clamps to MinTime, see #951",
 			in:   model.Earliest.Time(),
-			want: formatTime(MinTime),
+			want: "-9223309901257974",
 		},
 		{
 			name: "model.Latest clamps to MaxTime, see #951",
 			in:   model.Latest.Time(),
-			want: formatTime(MaxTime),
+			want: "9223309901257974",
 		},
 		{
 			name: "just before MinTime still clamps",
 			in:   MinTime.Add(-time.Second),
-			want: formatTime(MinTime),
+			want: "-9223309901257974",
 		},
 		{
 			name: "just after MaxTime still clamps",
 			in:   MaxTime.Add(time.Second),
-			want: formatTime(MaxTime),
+			want: "9223309901257974",
 		},
 		{
 			name: "MinTime itself is unaffected",
 			in:   MinTime,
-			want: formatTime(MinTime),
+			want: "-9223309901257974",
 		},
 	}
 	for _, tc := range tests {
