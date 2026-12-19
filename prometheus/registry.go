@@ -15,6 +15,7 @@ package prometheus
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -219,6 +220,36 @@ type Gatherer interface {
 	// expose an incomplete result and instead disregard the returned
 	// MetricFamily protobufs in case the returned error is non-nil.
 	Gather() ([]*dto.MetricFamily, error)
+}
+
+// GathererWithContext is an optional extension of Gatherer for implementations
+// that can honor a context.Context while gathering. Callers that hold a
+// Gatherer and a context should use GatherWithContext instead of asserting this
+// interface themselves.
+//
+// Implementations must keep Gather and GatherWithContext equivalent for a
+// context that is never done.
+type GathererWithContext interface {
+	Gatherer
+
+	// GatherWithContext behaves like Gather. If ctx is done before the
+	// gathering is complete, it stops early and returns ctx.Err() (or an
+	// error that wraps it). Implementations may also use ctx to carry
+	// request-scoped values to the code producing the metrics.
+	//
+	// The MetricFamily slice returned together with a context error should be
+	// disregarded.
+	GatherWithContext(ctx context.Context) ([]*dto.MetricFamily, error)
+}
+
+// GatherWithContext gathers from g with ctx if g implements
+// GathererWithContext. Otherwise, it calls g.Gather and ctx is ignored, which
+// includes not checking whether it is already done.
+func GatherWithContext(ctx context.Context, g Gatherer) ([]*dto.MetricFamily, error) {
+	if gc, ok := g.(GathererWithContext); ok {
+		return gc.GatherWithContext(ctx)
+	}
+	return g.Gather()
 }
 
 // Register registers the provided Collector with the DefaultRegisterer.
@@ -537,6 +568,24 @@ func (r *Registry) MustGather() []*dto.MetricFamily {
 // This includes collectors registered through wrapping collectors and nested
 // registries. Cleanup panics are recovered and reported as collection errors.
 func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
+	return r.GatherWithContext(context.Background())
+}
+
+// GatherWithContext implements GathererWithContext. It behaves like Gather
+// unless ctx is done.
+//
+// Collect has no context parameter, so a Collector that is already running
+// cannot be interrupted. If ctx is done before all Collectors have finished,
+// GatherWithContext does not start the Collectors that are still waiting,
+// returns nil and ctx.Err() without waiting for the running ones, and discards
+// whatever they still send. A running Collect that never returns therefore
+// keeps its goroutine, as it would with Gather. The context is not passed on to
+// the Collectors.
+func (r *Registry) GatherWithContext(ctx context.Context) ([]*dto.MetricFamily, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	r.mtx.RLock()
 
 	if len(r.collectorsByID) == 0 && len(r.uncheckedCollectors) == 0 {
@@ -557,6 +606,7 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 		wg                  sync.WaitGroup
 		safeErrs            = &SafeMultiError{} // To collect errors in a threadsafe way
 		registeredDescIDs   map[uint64]struct{} // Only used for pedantic checks
+		skipped             atomic.Bool         // Set if a collector was not run because ctx is done
 	)
 
 	goroutineBudget := len(r.collectorsByID) + len(r.uncheckedCollectors)
@@ -587,9 +637,20 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 		for {
 			select {
 			case collector := <-checkedCollectors:
-				safeErrs.Append(safeCollect(collector, checkedMetricChan))
+				// Once ctx is done, run through the remaining
+				// collectors without collecting so that wg
+				// still reaches zero.
+				if ctx.Err() == nil {
+					safeErrs.Append(safeCollect(collector, checkedMetricChan))
+				} else {
+					skipped.Store(true)
+				}
 			case collector := <-uncheckedCollectors:
-				safeErrs.Append(safeCollect(collector, uncheckedMetricChan))
+				if ctx.Err() == nil {
+					safeErrs.Append(safeCollect(collector, uncheckedMetricChan))
+				} else {
+					skipped.Store(true)
+				}
 			default:
 				return
 			}
@@ -611,28 +672,42 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 
 	// Drain both channels together in case of premature return. Collectors on
 	// either channel must be able to finish before the channels can be closed.
-	defer func() {
-		for checkedMetricChan != nil || uncheckedMetricChan != nil {
-			select {
-			case _, ok := <-checkedMetricChan:
-				if !ok {
-					checkedMetricChan = nil
-				}
-			case _, ok := <-uncheckedMetricChan:
-				if !ok {
-					uncheckedMetricChan = nil
+	// If ctx is done, do not wait for them: drain in the background instead.
+	var gatherErr error
+	defer func(checked, unchecked <-chan Metric) {
+		drain := func() {
+			for checked != nil || unchecked != nil {
+				select {
+				case _, ok := <-checked:
+					if !ok {
+						checked = nil
+					}
+				case _, ok := <-unchecked:
+					if !ok {
+						unchecked = nil
+					}
 				}
 			}
 		}
-	}()
+		if gatherErr != nil {
+			go drain()
+			return
+		}
+		drain()
+	}(checkedMetricChan, uncheckedMetricChan)
 
 	// Copy the channel references so we can nil them out later to remove
 	// them from the select statements below.
 	cmc := checkedMetricChan
 	umc := uncheckedMetricChan
 
+	done := ctx.Done()
+collect:
 	for {
 		select {
+		case <-done:
+			gatherErr = ctx.Err()
+			break collect
 		case metric, ok := <-cmc:
 			if !ok {
 				cmc = nil
@@ -664,6 +739,9 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 				// there are collectors. Do the same as above,
 				// just without the default.
 				select {
+				case <-done:
+					gatherErr = ctx.Err()
+					break collect
 				case metric, ok := <-cmc:
 					if !ok {
 						cmc = nil
@@ -702,6 +780,16 @@ func (r *Registry) Gather() ([]*dto.MetricFamily, error) {
 		if cmc == nil && umc == nil {
 			break
 		}
+	}
+	// Closed channels can win the select against ctx.Done(), so a gather
+	// that skipped collectors must still report the cancellation.
+	if gatherErr == nil && skipped.Load() {
+		gatherErr = ctx.Err()
+	}
+	if gatherErr != nil {
+		// The running workers skip the collectors that are still queued,
+		// so wg reaches zero and the channels get closed and drained.
+		return nil, gatherErr
 	}
 
 	r.lastMetricCount.Store(int64(len(metricHashes)))
@@ -963,8 +1051,24 @@ func processMetric(
 // (e.g. syntactically invalid metric or label names) will go undetected.
 type Gatherers []Gatherer
 
-// Gather implements Gatherer.
+// Gather implements Gatherer. It calls Gather on every member, also on those
+// that implement GathererWithContext.
 func (gs Gatherers) Gather() ([]*dto.MetricFamily, error) {
+	return gs.gather(context.Background(), false)
+}
+
+// GatherWithContext implements GathererWithContext. It behaves like Gather,
+// but calls GatherWithContext with ctx on the members that implement
+// GathererWithContext and Gather on the others. If ctx is done, it stops before
+// the next member and returns nil and ctx.Err(), whatever the members have
+// reported so far.
+func (gs Gatherers) GatherWithContext(ctx context.Context) ([]*dto.MetricFamily, error) {
+	return gs.gather(ctx, true)
+}
+
+// gather implements Gather and GatherWithContext. If withCtx is false, it calls
+// Gather on all members and ignores ctx.
+func (gs Gatherers) gather(ctx context.Context, withCtx bool) ([]*dto.MetricFamily, error) {
 	var (
 		metricFamiliesByName = map[string]*dto.MetricFamily{}
 		errs                 MultiError // The collected errors to return in the end.
@@ -979,9 +1083,22 @@ func (gs Gatherers) Gather() ([]*dto.MetricFamily, error) {
 	// Gather from all Gatherers first, so that the map of metric hashes can
 	// be presized with the total number of metrics.
 	for i, g := range gs {
-		mfsByGatherer[i], errsByGatherer[i] = g.Gather()
+		if !withCtx {
+			mfsByGatherer[i], errsByGatherer[i] = g.Gather()
+		} else {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			mfsByGatherer[i], errsByGatherer[i] = GatherWithContext(ctx, g)
+		}
 		for _, mf := range mfsByGatherer[i] {
 			metricCount += len(mf.Metric)
+		}
+	}
+	if withCtx {
+		// The last member may have been the one that ran into ctx.
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 	}
 	metricHashes := getMetricHashes(metricCount)
@@ -1255,7 +1372,13 @@ func compareLabelPairNames(a, b *dto.LabelPair) int {
 	return strings.Compare(a.GetName(), b.GetName())
 }
 
-var _ TransactionalGatherer = &MultiTRegistry{}
+var (
+	_ TransactionalGatherer            = &MultiTRegistry{}
+	_ TransactionalGathererWithContext = &MultiTRegistry{}
+	_ TransactionalGathererWithContext = &noTransactionGatherer{}
+	_ GathererWithContext              = &Registry{}
+	_ GathererWithContext              = Gatherers{}
+)
 
 // MultiTRegistry is a TransactionalGatherer that joins gathered metrics from multiple
 // transactional gatherers.
@@ -1273,30 +1396,64 @@ func NewMultiTRegistry(tGatherers ...TransactionalGatherer) *MultiTRegistry {
 	}
 }
 
-// Gather implements TransactionalGatherer interface.
+// Gather implements TransactionalGatherer interface. It calls Gather on every
+// member, also on those that implement TransactionalGathererWithContext.
 func (r *MultiTRegistry) Gather() (mfs []*dto.MetricFamily, done func(), err error) {
+	return r.gather(context.Background(), false)
+}
+
+// GatherWithContext implements TransactionalGathererWithContext. It behaves
+// like Gather, but calls GatherWithContext with ctx on the members that
+// implement TransactionalGathererWithContext and Gather on the others. If ctx
+// is done, it stops before the next member and returns nil and ctx.Err(). The
+// returned done function still releases what the members gathered so far.
+func (r *MultiTRegistry) GatherWithContext(ctx context.Context) (mfs []*dto.MetricFamily, done func(), err error) {
+	return r.gather(ctx, true)
+}
+
+// gather implements Gather and GatherWithContext. If withCtx is false, it calls
+// Gather on all members and ignores ctx.
+func (r *MultiTRegistry) gather(ctx context.Context, withCtx bool) (mfs []*dto.MetricFamily, done func(), err error) {
 	errs := MultiError{}
 
 	dFns := make([]func(), 0, len(r.tGatherers))
+	callDone := func() {
+		for _, d := range dFns {
+			d()
+		}
+	}
 	// TODO(bwplotka): Implement concurrency for those?
 	for _, g := range r.tGatherers {
+		var (
+			m []*dto.MetricFamily
+			d func()
+			e error
+		)
 		// TODO(bwplotka): Check for duplicates?
-		m, d, err := g.Gather()
-		errs.Append(err)
+		if !withCtx {
+			m, d, e = g.Gather()
+		} else {
+			if err := ctx.Err(); err != nil {
+				return nil, callDone, err
+			}
+			m, d, e = TransactionalGatherWithContext(ctx, g)
+		}
+		errs.Append(e)
 
 		mfs = append(mfs, m...)
 		dFns = append(dFns, d)
+	}
+	if withCtx {
+		if err := ctx.Err(); err != nil {
+			return nil, callDone, err
+		}
 	}
 
 	// TODO(bwplotka): Consider sort in place, given metric family in gather is sorted already.
 	sort.Slice(mfs, func(i, j int) bool {
 		return *mfs[i].Name < *mfs[j].Name
 	})
-	return mfs, func() {
-		for _, d := range dFns {
-			d()
-		}
-	}, errs.MaybeUnwrap()
+	return mfs, callDone, errs.MaybeUnwrap()
 }
 
 // TransactionalGatherer represents transactional gatherer that can be triggered to notify gatherer that memory
@@ -1326,6 +1483,31 @@ type TransactionalGatherer interface {
 	Gather() (_ []*dto.MetricFamily, done func(), err error)
 }
 
+// TransactionalGathererWithContext is an optional extension of
+// TransactionalGatherer for implementations that can honor a context.Context
+// while gathering. It is to TransactionalGatherer what GathererWithContext is
+// to Gatherer, and the same rules apply. Callers should use
+// TransactionalGatherWithContext instead of asserting this interface themselves.
+type TransactionalGathererWithContext interface {
+	TransactionalGatherer
+
+	// GatherWithContext behaves like Gather. If ctx is done before the
+	// gathering is complete, it stops early and returns ctx.Err() (or an
+	// error that wraps it). As for Gather, done must be called even if an
+	// error is returned.
+	GatherWithContext(ctx context.Context) (_ []*dto.MetricFamily, done func(), err error)
+}
+
+// TransactionalGatherWithContext gathers from g with ctx if g implements
+// TransactionalGathererWithContext. Otherwise, it calls g.Gather and ctx is
+// ignored, which includes not checking whether it is already done.
+func TransactionalGatherWithContext(ctx context.Context, g TransactionalGatherer) ([]*dto.MetricFamily, func(), error) {
+	if gc, ok := g.(TransactionalGathererWithContext); ok {
+		return gc.GatherWithContext(ctx)
+	}
+	return g.Gather()
+}
+
 // ToTransactionalGatherer transforms Gatherer to transactional one with noop as done function.
 func ToTransactionalGatherer(g Gatherer) TransactionalGatherer {
 	return &noTransactionGatherer{g: g}
@@ -1338,5 +1520,12 @@ type noTransactionGatherer struct {
 // Gather implements TransactionalGatherer interface.
 func (g *noTransactionGatherer) Gather() (_ []*dto.MetricFamily, done func(), err error) {
 	mfs, err := g.g.Gather()
+	return mfs, func() {}, err
+}
+
+// GatherWithContext implements TransactionalGathererWithContext interface. It
+// gathers with ctx if the wrapped Gatherer implements GathererWithContext.
+func (g *noTransactionGatherer) GatherWithContext(ctx context.Context) (_ []*dto.MetricFamily, done func(), err error) {
+	mfs, err := GatherWithContext(ctx, g.g)
 	return mfs, func() {}, err
 }
