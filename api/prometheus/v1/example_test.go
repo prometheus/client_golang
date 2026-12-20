@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"time"
 
@@ -287,4 +288,36 @@ func ExampleAPI_series() {
 	for _, lbl := range lbls {
 		fmt.Println(lbl)
 	}
+}
+
+func ExampleWithStatsResult() {
+	// A stand-in for Prometheus so the example runs without network access.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[],"stats":{"timings":{"evalTotalTime":0.25,"execTotalTime":0.5},"samples":{"totalQueryableSamples":1200,"peakSamples":40}}}}`)
+	}))
+	defer srv.Close()
+
+	client, err := api.NewClient(api.Config{Address: srv.URL})
+	if err != nil {
+		fmt.Printf("Error creating client: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Query keeps its signature. The statistics are copied into the value
+	// passed to WithStatsResult once the call succeeds. Use one QueryStats
+	// per call.
+	var stats v1.QueryStats
+	v1api := v1.NewAPI(client)
+	_, _, _, err = v1api.Query(context.Background(), "rate(http_requests_total[5m])", time.Now(), v1.WithStatsResult(&stats))
+	if err != nil {
+		fmt.Printf("Error querying Prometheus: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("eval:", stats.Timings.EvalTotalTime)
+	fmt.Println("total:", stats.Timings.ExecTotalTime)
+	fmt.Println("samples:", stats.Samples.TotalQueryableSamples, "peak:", stats.Samples.PeakSamples)
+	// Output:
+	// eval: 250ms
+	// total: 500ms
+	// samples: 1200 peak: 40
 }
