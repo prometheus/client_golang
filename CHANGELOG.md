@@ -4,6 +4,7 @@
 * [FEATURE] testutil: Add GatherAndFormat to encode a subset of metrics from a Gatherer. #2091
 * [FEATURE] collectors: Add `WithGoCollectorIntegerByteBucketBounds` option, so byte-valued runtime histograms such as `go_gc_heap_allocs_by_size_bytes` expose integer bucket bounds (`le="24"` instead of `le="24.999999999999996"`). Off by default. #2230
 * [BUGFIX] **breaking** api/prometheus/v1: Fix `TSDBBlocks` so it can decode real server responses; fixes issues with data enveloping and aligns the TSDB Blocks struct types to match the upstream Prometheus counterpart. #1928
+* [BUGFIX] api/prometheus/v1: Decode API error responses sent with status codes other than 400 and 422, returning the API error type and message (for example `timeout` for a 503) instead of a generic `server_error`/`client_error`. `Error.Detail` is now empty for these API errors; non-API HTTP error bodies are still returned there. #2277
 * [BUGFIX] prometheus: `DeletePartialMatch` on a curried vector now deletes only metrics that carry the curried label values. Before, it could also delete matching metrics with other values for the curried labels. #2202
 * [BUGFIX] prometheus: `MetricVec` no longer holds its lock while `Collect` sends metrics to `Gather`, so a slow or blocked `Metric.Write` during a scrape no longer blocks `WithLabelValues` and other calls on the vector. #2157
 * [BUGFIX] promlint: `New` now accepts quoted UTF-8 metric and label names in the text input instead of failing with an invalid name error. #2260
