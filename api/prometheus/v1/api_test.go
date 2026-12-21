@@ -1742,6 +1742,14 @@ func TestAPIClientDo(t *testing.T) {
 				Msg:  "server error: 500",
 			},
 		},
+		{
+			code:     http.StatusNotFound,
+			response: `{"status":"error"}`,
+			expectedErr: &Error{
+				Type: ErrClient,
+				Msg:  "client error: 404",
+			},
+		},
 		// A JSON body that is not an error response from the API, for
 		// example from a proxy, is returned as the error detail.
 		{
