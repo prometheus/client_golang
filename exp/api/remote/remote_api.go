@@ -375,10 +375,9 @@ func (r *API) attemptWrite(ctx context.Context, compr Compression, msgType Write
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return WriteResponseStats{}, fmt.Errorf("reading response body: %w", err)
-	}
+	// The body is only used for the error message below. The status code decides
+	// about success and retries, even if reading the body fails.
+	body, readErr := io.ReadAll(resp.Body)
 
 	rs := WriteResponseStats{}
 	if msgType == WriteV2MessageType {
@@ -393,6 +392,9 @@ func (r *API) attemptWrite(ctx context.Context, compr Compression, msgType Write
 	}
 
 	err = fmt.Errorf("server returned HTTP status %s: %s", resp.Status, body)
+	if readErr != nil {
+		err = fmt.Errorf("%w (reading response body: %w)", err, readErr)
+	}
 	if resp.StatusCode/100 == 5 ||
 		(r.opts.retryOnRateLimit && resp.StatusCode == http.StatusTooManyRequests) {
 		return rs, retryableError{err, retryAfterDuration(resp.Header.Get("Retry-After"))}

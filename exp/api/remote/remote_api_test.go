@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -407,6 +408,65 @@ func TestRemoteAPI_Write_GenericProtoResetsPooledBuffer(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("unexpected payload: got %x, want %x", got, want)
+	}
+}
+
+func TestRemoteAPI_Write_TruncatedResponseBody(t *testing.T) {
+	req := testV2()
+
+	for _, tc := range []struct {
+		name             string
+		status           int
+		expectedRequests int
+		expectedStats    WriteResponseStats
+		expectedErr      string
+	}{
+		{name: "2xx is a success", status: http.StatusOK, expectedRequests: 1, expectedStats: stats(req)},
+		{name: "5xx is retried", status: http.StatusServiceUnavailable, expectedRequests: 2, expectedStats: stats(req)},
+		{name: "429 is retried", status: http.StatusTooManyRequests, expectedRequests: 2, expectedStats: stats(req)},
+		{name: "4xx is not retried", status: http.StatusBadRequest, expectedRequests: 1, expectedErr: "server returned HTTP status 400 Bad Request: partial"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				status := http.StatusOK
+				if requests.Add(1) == 1 {
+					status = tc.status
+					// The server closes the connection, because the body is shorter than announced.
+					w.Header().Set("Content-Length", "100")
+				}
+				if status == http.StatusOK {
+					resp := NewWriteResponse()
+					resp.Add(stats(req))
+					resp.writeHeaders(WriteV2MessageType, w)
+				}
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "partial")
+			}))
+			t.Cleanup(srv.Close)
+
+			client, err := NewAPI(srv.URL,
+				WithAPIHTTPClient(srv.Client()),
+				WithAPIBackoff(BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 3}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := client.Write(context.Background(), WriteV2MessageType, WriteModeNone, req)
+			if tc.expectedErr == "" && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if tc.expectedErr != "" && (err == nil || !strings.Contains(err.Error(), tc.expectedErr)) {
+				t.Errorf("expected error containing %q, got %v", tc.expectedErr, err)
+			}
+			if n := int(requests.Load()); n != tc.expectedRequests {
+				t.Errorf("expected %d requests, got %d", tc.expectedRequests, n)
+			}
+			if diff := cmp.Diff(tc.expectedStats, got, cmpopts.IgnoreUnexported(WriteResponseStats{})); diff != "" {
+				t.Error("unexpected stats", diff)
+			}
+		})
 	}
 }
 
