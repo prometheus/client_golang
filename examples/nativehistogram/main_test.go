@@ -132,12 +132,12 @@ func TestBucketLimitReset(t *testing.T) {
 	})
 	reg.MustRegister(h)
 
-	// Populate more than NativeHistogramMaxBucketNumber buckets.
-	for _, v := range []float64{1, 2, 4, 8} {
+	// Fill exactly NativeHistogramMaxBucketNumber buckets.
+	for _, v := range []float64{1, 2} {
 		h.Observe(v)
 	}
 
-	// Wait past NativeHistogramMinResetDuration, then observe another value to trigger reset.
+	// Wait past NativeHistogramMinResetDuration, then observe a value that needs a new bucket to trigger reset.
 	time.Sleep(5 * time.Millisecond)
 	h.Observe(16)
 
