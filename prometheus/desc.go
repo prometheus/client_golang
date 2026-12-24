@@ -122,42 +122,44 @@ func (v2) NewDesc(fqName, help string, variableLabels ConstrainableLabels, const
 	// their sorted label names) plus the fqName (at position 0).
 	labelValues := make([]string, 1, len(constLabels)+1)
 	labelValues[0] = fqName
-	labelNames := make([]string, 0, len(constLabels)+len(d.variableLabels.names))
-	labelNameSet := map[string]struct{}{}
-	// First add only the const label names and sort them...
+	constLabelNames := make([]string, 0, len(constLabels))
+	// First collect and sort the constant label names.
 	for labelName := range constLabels {
 		if !checkLabelName(labelName) {
 			d.err = fmt.Errorf("%q is not a valid label name for metric %q", labelName, fqName)
 			return d
 		}
-		labelNames = append(labelNames, labelName)
-		labelNameSet[labelName] = struct{}{}
+		constLabelNames = append(constLabelNames, labelName)
 	}
-	sort.Strings(labelNames)
-	// ... so that we can now add const label values in the order of their names.
-	for _, labelName := range labelNames {
+	slices.Sort(constLabelNames)
+	// Add constant label values in the sorted order of their names.
+	for _, labelName := range constLabelNames {
 		labelValues = append(labelValues, constLabels[labelName])
 	}
 	// Validate the const label values. They can't have a wrong cardinality, so
-	// use in len(labelValues) as expectedNumberOfValues.
+	// use len(labelValues) as expectedNumberOfValues.
 	if err := validateLabelValues(labelValues, len(labelValues)); err != nil {
 		d.err = err
 		return d
 	}
-	// Now add the variable label names, but prefix them with something that
-	// cannot be in a regular label name. That prevents matching the label
-	// dimension with a different mix between preset and variable labels.
 	for _, label := range d.variableLabels.names {
 		if !checkLabelName(label) {
 			d.err = fmt.Errorf("%q is not a valid label name for metric %q", label, fqName)
 			return d
 		}
-		labelNames = append(labelNames, "$"+label)
-		labelNameSet[label] = struct{}{}
 	}
-	if len(labelNames) != len(labelNameSet) {
-		d.err = fmt.Errorf("duplicate label names in constant and variable labels for metric %q", fqName)
-		return d
+	var prevVarLabel string
+	for i := range d.variableLabels.names {
+		vi := i
+		if d.variableLabels.sortedIndices != nil {
+			vi = d.variableLabels.sortedIndices[i]
+		}
+		label := d.variableLabels.names[vi]
+		if _, dup := constLabels[label]; dup || (i > 0 && label == prevVarLabel) {
+			d.err = fmt.Errorf("duplicate label names in constant and variable labels for metric %q", fqName)
+			return d
+		}
+		prevVarLabel = label
 	}
 
 	xxh := xxhash.New()
@@ -166,17 +168,28 @@ func (v2) NewDesc(fqName, help string, variableLabels ConstrainableLabels, const
 		xxh.Write(separatorByteSlice)
 	}
 	d.id = xxh.Sum64()
-	// Sort labelNames so that order doesn't matter for the hash.
-	sort.Strings(labelNames)
-	// Now hash together (in this order) the help string, the unit string and the sorted
-	// label names.
+	// Hash together (in this order) the help string, the unit string, the
+	// sorted constant label names, and the sorted variable label names. An
+	// extra separator byte separates constant and variable label names because
+	// valid UTF-8 label names are non-empty and cannot contain
+	// model.SeparatorByte (0xff), preventing collisions between preset and
+	// variable label splits for any valid UTF-8 label names.
 	xxh.Reset()
 	xxh.WriteString(help)
 	xxh.Write(separatorByteSlice)
 	xxh.WriteString(d.unit)
 	xxh.Write(separatorByteSlice)
-	for _, labelName := range labelNames {
+	for _, labelName := range constLabelNames {
 		xxh.WriteString(labelName)
+		xxh.Write(separatorByteSlice)
+	}
+	xxh.Write(separatorByteSlice)
+	for i := range d.variableLabels.names {
+		vi := i
+		if d.variableLabels.sortedIndices != nil {
+			vi = d.variableLabels.sortedIndices[i]
+		}
+		xxh.WriteString(d.variableLabels.names[vi])
 		xxh.Write(separatorByteSlice)
 	}
 	d.dimHash = xxh.Sum64()
