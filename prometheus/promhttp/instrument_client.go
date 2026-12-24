@@ -189,7 +189,10 @@ func InstrumentRoundTripperTrace(it *InstrumentTrace, next http.RoundTripper) Ro
 					it.DNSStart(time.Since(start).Seconds())
 				}
 			},
-			DNSDone: func(_ httptrace.DNSDoneInfo) {
+			DNSDone: func(info httptrace.DNSDoneInfo) {
+				if info.Err != nil {
+					return
+				}
 				if it.DNSDone != nil {
 					it.DNSDone(time.Since(start).Seconds())
 				}
@@ -240,7 +243,10 @@ func InstrumentRoundTripperTrace(it *InstrumentTrace, next http.RoundTripper) Ro
 					it.Wait100Continue(time.Since(start).Seconds())
 				}
 			},
-			WroteRequest: func(_ httptrace.WroteRequestInfo) {
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err != nil {
+					return
+				}
 				if it.WroteRequest != nil {
 					it.WroteRequest(time.Since(start).Seconds())
 				}
