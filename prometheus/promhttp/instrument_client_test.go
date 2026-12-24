@@ -15,9 +15,12 @@ package promhttp
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"reflect"
 	"sort"
 	"strings"
@@ -347,6 +350,81 @@ func TestInstrumentRoundTripperDynamicLabelUsesOutgoingRequest(t *testing.T) {
 				t.Errorf("resolver received request %p, want outgoing request %p", resolvedRequest, request)
 			}
 		})
+	}
+}
+
+func TestInstrumentRoundTripperTraceSkipsHooksOnError(t *testing.T) {
+	errHook := errors.New("hook failed")
+
+	tests := []struct {
+		name string
+		// set registers observe as the hook under test.
+		set func(it *InstrumentTrace, observe func(float64))
+		// call invokes the hook under test the way net/http does.
+		call func(trace *httptrace.ClientTrace, err error)
+	}{
+		{
+			name: "PutIdleConn",
+			set:  func(it *InstrumentTrace, observe func(float64)) { it.PutIdleConn = observe },
+			call: func(trace *httptrace.ClientTrace, err error) { trace.PutIdleConn(err) },
+		},
+		{
+			name: "DNSDone",
+			set:  func(it *InstrumentTrace, observe func(float64)) { it.DNSDone = observe },
+			call: func(trace *httptrace.ClientTrace, err error) { trace.DNSDone(httptrace.DNSDoneInfo{Err: err}) },
+		},
+		{
+			name: "ConnectDone",
+			set:  func(it *InstrumentTrace, observe func(float64)) { it.ConnectDone = observe },
+			call: func(trace *httptrace.ClientTrace, err error) { trace.ConnectDone("tcp", "192.0.2.1:80", err) },
+		},
+		{
+			name: "TLSHandshakeDone",
+			set:  func(it *InstrumentTrace, observe func(float64)) { it.TLSHandshakeDone = observe },
+			call: func(trace *httptrace.ClientTrace, err error) { trace.TLSHandshakeDone(tls.ConnectionState{}, err) },
+		},
+		{
+			name: "WroteRequest",
+			set:  func(it *InstrumentTrace, observe func(float64)) { it.WroteRequest = observe },
+			call: func(trace *httptrace.ClientTrace, err error) {
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+			},
+		},
+	}
+
+	for _, test := range tests {
+		for _, outcome := range []struct {
+			name string
+			err  error
+			want int
+		}{
+			{name: "success", err: nil, want: 1},
+			{name: "error", err: errHook, want: 0},
+		} {
+			t.Run(test.name+"/"+outcome.name, func(t *testing.T) {
+				observations := 0
+				it := &InstrumentTrace{}
+				test.set(it, func(float64) { observations++ })
+
+				next := RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					test.call(httptrace.ContextClientTrace(r.Context()), outcome.err)
+					return &http.Response{
+						StatusCode: http.StatusNoContent,
+						Body:       http.NoBody,
+					}, nil
+				})
+				request := httptest.NewRequest(http.MethodGet, "http://example.test/metrics", nil)
+
+				response, err := InstrumentRoundTripperTrace(it, next).RoundTrip(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer response.Body.Close()
+				if observations != outcome.want {
+					t.Errorf("got %d observations, want %d", observations, outcome.want)
+				}
+			})
+		}
 	}
 }
 
