@@ -1564,100 +1564,111 @@ func TestNativeHistogramExemplar(t *testing.T) {
 		})
 	}
 
-	// Test the histogram with negative NativeHistogramExemplarTTL
-	h = NewHistogram(HistogramOpts{
-		Name:                        "test",
-		Help:                        "test help",
-		Buckets:                     []float64{1, 2, 3, 4},
-		NativeHistogramBucketFactor: 1.1,
-		NativeHistogramMaxExemplars: 3,
-		NativeHistogramExemplarTTL:  -1 * time.Second,
-	}).(*histogram)
+	// Test the histogram with negative NativeHistogramExemplarTTL, including -1
+	// (-1ns) which must not be confused with disabled exemplars.
+	for _, ttl := range []time.Duration{-1, -1 * time.Second} {
+		t.Run("negative ttl "+ttl.String(), func(t *testing.T) {
+			base := time.Now()
+			h := NewHistogram(HistogramOpts{
+				Name:                        "test",
+				Help:                        "test help",
+				Buckets:                     []float64{1, 2, 3, 4},
+				NativeHistogramBucketFactor: 1.1,
+				NativeHistogramMaxExemplars: 3,
+				NativeHistogramExemplarTTL:  ttl,
+			}).(*histogram)
 
-	tcs = []struct {
-		name           string
-		addFunc        func(*histogram)
-		expectedValues []float64
-	}{
-		{
-			name: "add exemplars to the limit",
-			addFunc: func(h *histogram) {
-				// Set explicit mock timestamps so the "oldest" ordering is
-				// deterministic on Windows, where time.Now() has ~15ms
-				// resolution and rapid calls may return the same value.
-				base := time.Now()
-				h.now = func() time.Time { return base }
-				h.ObserveWithExemplar(1, Labels{"id": "1"})
-				h.now = func() time.Time { return base.Add(time.Millisecond) }
-				h.ObserveWithExemplar(3, Labels{"id": "1"})
-				h.now = func() time.Time { return base.Add(2 * time.Millisecond) }
-				h.ObserveWithExemplar(5, Labels{"id": "1"})
-			},
-			expectedValues: []float64{1, 3, 5},
-		},
-		{
-			name: "remove exemplar with oldest timestamp, the removed index is smaller than inserted index",
-			addFunc: func(h *histogram) {
-				h.now = func() time.Time { return time.Now().Add(time.Second) }
-				h.ObserveWithExemplar(4, Labels{"id": "1"})
-			},
-			expectedValues: []float64{3, 4, 5},
-		},
-		{
-			name: "remove exemplar with oldest timestamp, the removed index equals to inserted index",
-			addFunc: func(h *histogram) {
-				h.now = func() time.Time { return time.Now().Add(2 * time.Second) }
-				h.ObserveWithExemplar(0, Labels{"id": "1"})
-			},
-			expectedValues: []float64{0, 4, 5},
-		},
-		{
-			name: "remove exemplar with oldest timestamp, the removed index is bigger than inserted index",
-			addFunc: func(h *histogram) {
-				h.now = func() time.Time { return time.Now().Add(3 * time.Second) }
-				h.ObserveWithExemplar(3, Labels{"id": "1"})
-			},
-			expectedValues: []float64{0, 3, 4},
-		},
-	}
+			tcs := []struct {
+				name           string
+				addFunc        func(*histogram)
+				expectedValues []float64
+			}{
+				{
+					name: "add exemplars to the limit",
+					addFunc: func(h *histogram) {
+						// Set explicit mock timestamps so the "oldest" ordering is
+						// deterministic on Windows, where time.Now() has ~15ms
+						// resolution and rapid calls may return the same value.
+						h.now = func() time.Time { return base }
+						h.ObserveWithExemplar(1, Labels{"id": "1"})
+						h.now = func() time.Time { return base.Add(time.Millisecond) }
+						h.ObserveWithExemplar(3, Labels{"id": "1"})
+						h.now = func() time.Time { return base.Add(2 * time.Millisecond) }
+						h.ObserveWithExemplar(5, Labels{"id": "1"})
+					},
+					expectedValues: []float64{1, 3, 5},
+				},
+				{
+					name: "remove exemplar with oldest timestamp, the removed index is smaller than inserted index",
+					addFunc: func(h *histogram) {
+						h.now = func() time.Time { return base.Add(time.Second) }
+						h.ObserveWithExemplar(4, Labels{"id": "1"})
+					},
+					expectedValues: []float64{3, 4, 5},
+				},
+				{
+					name: "remove exemplar with oldest timestamp, the removed index equals to inserted index",
+					addFunc: func(h *histogram) {
+						h.now = func() time.Time { return base.Add(2 * time.Second) }
+						h.ObserveWithExemplar(0, Labels{"id": "1"})
+					},
+					expectedValues: []float64{0, 4, 5},
+				},
+				{
+					name: "remove exemplar with oldest timestamp, the removed index is bigger than inserted index",
+					addFunc: func(h *histogram) {
+						h.now = func() time.Time { return base.Add(3 * time.Second) }
+						h.ObserveWithExemplar(3, Labels{"id": "1"})
+					},
+					expectedValues: []float64{0, 3, 4},
+				},
+				{
+					name: "remove exemplar with oldest timestamp even when clock steps backward",
+					addFunc: func(h *histogram) {
+						// Value 3.1 is closer to 3 than 4, so the closest-pair fallback
+						// would replace 3 instead of the oldest exemplar 4.
+						h.now = func() time.Time { return base.Add(-10 * time.Second) }
+						h.ObserveWithExemplar(3.1, Labels{"id": "1"})
+					},
+					expectedValues: []float64{0, 3, 3.1},
+				},
+			}
 
-	for _, tc := range tcs {
-		t.Run(tc.name, func(t *testing.T) {
-			tc.addFunc(h)
-			compareNativeExemplarValues(t, h.nativeExemplars.exemplars, tc.expectedValues)
+			for _, tc := range tcs {
+				t.Run(tc.name, func(t *testing.T) {
+					tc.addFunc(h)
+					var m dto.Metric
+					if err := h.Write(&m); err != nil {
+						t.Fatalf("unexpected error writing histogram: %v", err)
+					}
+					compareNativeExemplarValues(t, m.GetHistogram().GetExemplars(), tc.expectedValues)
+				})
+			}
 		})
 	}
 
-	// Test the histogram with negative NativeHistogramMaxExemplars
-	h = NewHistogram(HistogramOpts{
-		Name:                        "test",
-		Help:                        "test help",
-		Buckets:                     []float64{1, 2, 3, 4},
-		NativeHistogramBucketFactor: 1.1,
-		NativeHistogramMaxExemplars: -1,
-		NativeHistogramExemplarTTL:  -1 * time.Second,
-	}).(*histogram)
+	// Test the histogram with negative NativeHistogramMaxExemplars.
+	for _, ttl := range []time.Duration{0, 10 * time.Second, -1, -1 * time.Second} {
+		t.Run("disabled exemplars ttl "+ttl.String(), func(t *testing.T) {
+			h := NewHistogram(HistogramOpts{
+				Name:                        "test",
+				Help:                        "test help",
+				Buckets:                     []float64{1, 2, 3, 4},
+				NativeHistogramBucketFactor: 1.1,
+				NativeHistogramMaxExemplars: -1,
+				NativeHistogramExemplarTTL:  ttl,
+			})
 
-	tcs = []struct {
-		name           string
-		addFunc        func(*histogram)
-		expectedValues []float64
-	}{
-		{
-			name: "add exemplars to the limit, but no effect",
-			addFunc: func(h *histogram) {
-				h.ObserveWithExemplar(1, Labels{"id": "1"})
-				h.ObserveWithExemplar(3, Labels{"id": "1"})
-				h.ObserveWithExemplar(5, Labels{"id": "1"})
-			},
-			expectedValues: []float64{},
-		},
-	}
+			eo := h.(ExemplarObserver)
+			eo.ObserveWithExemplar(1, Labels{"id": "1"})
+			eo.ObserveWithExemplar(3, Labels{"id": "1"})
+			eo.ObserveWithExemplar(5, Labels{"id": "1"})
 
-	for _, tc := range tcs {
-		t.Run(tc.name, func(t *testing.T) {
-			tc.addFunc(h)
-			compareNativeExemplarValues(t, h.nativeExemplars.exemplars, tc.expectedValues)
+			var m dto.Metric
+			if err := h.Write(&m); err != nil {
+				t.Fatalf("unexpected error writing histogram: %v", err)
+			}
+			compareNativeExemplarValues(t, m.GetHistogram().GetExemplars(), nil)
 		})
 	}
 }
