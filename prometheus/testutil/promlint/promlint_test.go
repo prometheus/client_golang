@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	dto "github.com/prometheus/client_model/go"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 )
@@ -752,6 +753,189 @@ request_duration::_seconds 10
 		},
 	}
 	runTests(t, tests)
+}
+
+func TestLintReservedLabelPrefix(t *testing.T) {
+	tests := []test{
+		{
+			name: "label with reserved double-underscore prefix",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{__reserved__="foo"} 10
+`,
+			problems: []promlint.Problem{
+				{
+					Metric: "http_requests_total",
+					Text:   `label name "__reserved__" must not begin with the reserved "__" prefix`,
+				},
+			},
+		},
+		{
+			name: "normal label name",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{method="get"} 10
+`,
+		},
+		{
+			name: "label containing double underscore but not as a prefix",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{method__name="get"} 10
+`,
+		},
+		{
+			name: "label with single underscore prefix",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{_method="get"} 10
+`,
+		},
+		{
+			name: "multiple metrics and labels with reserved prefix",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{method="get",__reserved__="foo"} 10
+http_requests_total{method="post",__other__="bar"} 5
+`,
+			problems: []promlint.Problem{
+				{
+					Metric: "http_requests_total",
+					Text:   `label name "__other__" must not begin with the reserved "__" prefix`,
+				},
+				{
+					Metric: "http_requests_total",
+					Text:   `label name "__reserved__" must not begin with the reserved "__" prefix`,
+				},
+			},
+		},
+		{
+			name: "metric with no labels",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total 10
+`,
+		},
+		{
+			name: "label name exactly the reserved prefix",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{__="foo"} 10
+`,
+			problems: []promlint.Problem{
+				{
+					Metric: "http_requests_total",
+					Text:   `label name "__" must not begin with the reserved "__" prefix`,
+				},
+			},
+		},
+		{
+			name: "label name that is a single underscore",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{_="foo"} 10
+`,
+		},
+		{
+			name: "standard Prometheus-internal labels are flagged as reserved by design",
+			// __address__, __scheme__, and similar scrape-target-metadata
+			// labels are themselves reserved per the data model, so they are
+			// correctly flagged here too. These normally live only in scrape
+			// target metadata, not in exposed metric labels, but if a caller
+			// feeds such a label through promlint (e.g. by including
+			// target-metadata labels in the input), the resulting problem is
+			// intended behavior, not a false positive.
+			//
+			// Note: "__name__" specifically cannot be used to exercise this
+			// case here, since the underlying text-format parser
+			// (expfmt.TextParser) already rejects it as a reserved label name
+			// before promlint's own validations ever run.
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{__address__="127.0.0.1:9090",__scheme__="http"} 10
+`,
+			problems: []promlint.Problem{
+				{
+					Metric: "http_requests_total",
+					Text:   `label name "__address__" must not begin with the reserved "__" prefix`,
+				},
+				{
+					Metric: "http_requests_total",
+					Text:   `label name "__scheme__" must not begin with the reserved "__" prefix`,
+				},
+			},
+		},
+		{
+			name: "reserved prefix check is case-sensitive on the label name's own casing",
+			in: `
+# HELP http_requests_total Test metric.
+# TYPE http_requests_total counter
+http_requests_total{__Foo="a",__foo="b"} 10
+`,
+			problems: []promlint.Problem{
+				{
+					Metric: "http_requests_total",
+					Text:   `label name "__Foo" must not begin with the reserved "__" prefix`,
+				},
+				{
+					Metric: "http_requests_total",
+					Text:   `label name "__foo" must not begin with the reserved "__" prefix`,
+				},
+			},
+		},
+	}
+	runTests(t, tests)
+}
+
+// "__name__" is rejected outright by the text-format parser (it is reserved
+// for the metric name itself), so TestLintReservedLabelPrefix cannot exercise
+// it as an ordinary label through promlint.New. A caller using
+// NewWithMetricFamilies with hand-built dto.MetricFamily values (e.g. scraped
+// target-metadata label sets) can still produce it as a literal label,
+// bypassing that parser check. This confirms LintReservedLabelPrefix flags it
+// there too, as intended: "__name__" is genuinely reserved per the data
+// model, so this is not a false positive to "fix" later.
+func TestLintReservedLabelPrefixWithMetricNameLabel(t *testing.T) {
+	name := "http_requests_total"
+	labelName := "__name__"
+	labelValue := "http_requests_total"
+	mfs := []*dto.MetricFamily{
+		{
+			Name: &name,
+			Help: new("Test metric."),
+			Type: dto.MetricType_COUNTER.Enum(),
+			Metric: []*dto.Metric{
+				{
+					Label: []*dto.LabelPair{
+						{Name: &labelName, Value: &labelValue},
+					},
+					Counter: &dto.Counter{Value: proto.Float64(10)},
+				},
+			},
+		},
+	}
+
+	l := promlint.NewWithMetricFamilies(mfs)
+	problems, err := l.Lint()
+	if err != nil {
+		t.Fatalf("Lint returned an unexpected error: %v", err)
+	}
+
+	want := []promlint.Problem{
+		{Metric: name, Text: `label name "__name__" must not begin with the reserved "__" prefix`},
+	}
+	if !reflect.DeepEqual(want, problems) {
+		t.Fatalf("unexpected problems:\n- want: %v\n-  got: %v", want, problems)
+	}
 }
 
 func TestLintCamelCase(t *testing.T) {
