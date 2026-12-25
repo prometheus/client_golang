@@ -1740,29 +1740,31 @@ func addAndResetCounts(hot, cold *histogramCounts) {
 type nativeExemplars struct {
 	sync.Mutex
 
-	// Time-to-live for exemplars, it is set to -1 if exemplars are disabled, that is NativeHistogramMaxExemplars is below 0.
-	// The ttl is used on insertion to remove an exemplar that is older than ttl, if present.
+	// Time-to-live for exemplars. A value of 0 means exemplars are disabled
+	// (i.e., NativeHistogramMaxExemplars is below 0). A negative value always
+	// removes the oldest exemplar once the limit is reached. Otherwise, ttl is
+	// used on insertion to remove an exemplar that is older than ttl, if
+	// present.
 	ttl time.Duration
 
 	exemplars []*dto.Exemplar
 }
 
 func (n *nativeExemplars) isEnabled() bool {
-	return n.ttl != -1
+	return n.ttl != 0
 }
 
 func makeNativeExemplars(ttl time.Duration, maxCount int) nativeExemplars {
+	if maxCount < 0 {
+		return nativeExemplars{}
+	}
+
 	if ttl == 0 {
 		ttl = 5 * time.Minute
 	}
 
 	if maxCount == 0 {
 		maxCount = 10
-	}
-
-	if maxCount < 0 {
-		maxCount = 0
-		ttl = -1
 	}
 
 	return nativeExemplars{
@@ -1876,8 +1878,9 @@ func (n *nativeExemplars) addExemplar(e *dto.Exemplar) {
 	// n.exemplars[nIdx-1].Value < e.Value (if nIdx > 0)
 	// e.Value <= n.exemplars[nIdx].Value (if nIdx < len(n.exemplars))
 
-	if otIdx != -1 && e.Timestamp.AsTime().Sub(ot) > n.ttl {
-		// If the oldest exemplar has expired, then replace it with the new exemplar.
+	if otIdx != -1 && (n.ttl < 0 || e.Timestamp.AsTime().Sub(ot) > n.ttl) {
+		// If the oldest exemplar has expired, or negative TTL is configured to
+		// always evict the oldest exemplar, replace it with the new exemplar.
 		rIdx = otIdx
 	} else {
 		// In the previous for loop, when calculating the closest pair of exemplars,
