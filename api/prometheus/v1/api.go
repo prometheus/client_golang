@@ -363,9 +363,13 @@ type queryResult struct {
 	// The decoded value.
 	v model.Value
 
-	// statsResult, if set, receives data.stats once the result has been
-	// decoded. It is set by Query and QueryRange from WithStatsResult.
-	statsResult *QueryStats
+	// wantStats is set by Query and QueryRange when WithStatsResult was
+	// given. Only then is data.stats decoded into stats.
+	wantStats bool
+	// stats holds data.stats once the result has been decoded, or nil if the
+	// response had no readable statistics. It is copied to the
+	// WithStatsResult destination only after the whole call succeeded.
+	stats *QueryStats
 }
 
 // TSDBResult contains the result from querying the tsdb endpoint.
@@ -834,8 +838,11 @@ func (h *httpAPI) Query(ctx context.Context, query string, ts time.Time, opts ..
 		q.Set("time", formatTime(ts))
 	}
 
-	qres := queryResult{statsResult: opt.statsResult}
+	qres := queryResult{wantStats: opt.statsResult != nil}
 	_, warnings, infos, err := h.client.DoGetFallback(ctx, u, q, &qres)
+	if err == nil {
+		qres.storeStats(opt.statsResult)
+	}
 	return qres.v, warnings, infos, err
 }
 
@@ -849,8 +856,11 @@ func (h *httpAPI) QueryRange(ctx context.Context, query string, r Range, opts ..
 	q.Set("end", formatTime(r.End))
 	q.Set("step", formatDuration(r.Step))
 
-	qres := queryResult{statsResult: opt.statsResult}
+	qres := queryResult{wantStats: opt.statsResult != nil}
 	_, warnings, infos, err := h.client.DoGetFallback(ctx, u, q, &qres)
+	if err == nil {
+		qres.storeStats(opt.statsResult)
+	}
 	return qres.v, warnings, infos, err
 }
 

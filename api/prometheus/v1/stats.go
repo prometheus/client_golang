@@ -215,14 +215,25 @@ func decodeQueryStats(raw []byte) (QueryStats, bool) {
 	return qs, true
 }
 
-// storeStats copies the decoded statistics into the destination requested
-// with WithStatsResult, if there is one. It must only be called after the
-// query result itself was decoded successfully.
-func (qr *queryResult) storeStats(raw []byte) {
-	if qr.statsResult == nil {
+// decodeStats keeps data.stats on qr if WithStatsResult asked for them. It
+// must only be called after the query result itself was decoded
+// successfully. It does not touch the WithStatsResult destination: the
+// envelope around data, including its status, is checked only after data has
+// been decoded, so the call can still fail at this point.
+func (qr *queryResult) decodeStats(raw []byte) {
+	if !qr.wantStats {
 		return
 	}
 	if qs, ok := decodeQueryStats(raw); ok {
-		*qr.statsResult = qs
+		qr.stats = &qs
+	}
+}
+
+// storeStats copies the statistics kept by decodeStats into dst. Query and
+// QueryRange call it only when the whole call succeeded, so that a failed
+// call leaves dst untouched.
+func (qr *queryResult) storeStats(dst *QueryStats) {
+	if dst != nil && qr.stats != nil {
+		*dst = *qr.stats
 	}
 }

@@ -60,8 +60,9 @@ func (qr *queryResult) UnmarshalJSON(b []byte) error {
 	default:
 		err = fmt.Errorf("unexpected value type %q", v.Type)
 	}
+	qr.stats = nil
 	if err == nil {
-		qr.storeStats(v.Stats)
+		qr.decodeStats(v.Stats)
 	}
 	return err
 }

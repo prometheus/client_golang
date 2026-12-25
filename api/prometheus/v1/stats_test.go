@@ -165,24 +165,43 @@ func TestWithStatsResultLeftUntouched(t *testing.T) {
 		{name: "undecodable result", status: 200, wantErr: true, body: `{"status":"success","data":{"resultType":"vector","result":"x","stats":{"samples":{"totalQueryableSamples":1}}}}`},
 		{name: "server error", status: 500, wantErr: true, body: `{"status":"error","errorType":"internal","error":"boom","data":{"stats":{"samples":{"totalQueryableSamples":1}}}}`},
 		{name: "bad request", status: 400, wantErr: true, body: `{"status":"error","errorType":"bad_data","error":"parse error"}`},
+		// A 2xx response is decoded into the result before its status is
+		// checked, so these reach the point where data.stats is read.
+		{name: "error status with 200", status: 200, wantErr: true, body: `{"status":"error","errorType":"internal","error":"boom","data":{"resultType":"scalar","result":[1,"1"],"stats":{"samples":{"totalQueryableSamples":1}}}}`},
+		{name: "envelope undecodable after data", status: 200, wantErr: true, body: `{"status":"success","data":{"resultType":"scalar","result":[1,"1"],"stats":{"samples":{"totalQueryableSamples":1}}},"warnings":5}`},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			a := newStatsTestAPI(t, func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(tc.body))
-			})
+	calls := []struct {
+		name string
+		do   func(a API, qs *QueryStats) error
+	}{
+		{name: "Query", do: func(a API, qs *QueryStats) error {
+			_, _, _, err := a.Query(context.Background(), "1", time.Time{}, WithStatsResult(qs))
+			return err
+		}},
+		{name: "QueryRange", do: func(a API, qs *QueryStats) error {
+			_, _, _, err := a.QueryRange(context.Background(), "1", Range{Start: time.Unix(0, 0), End: time.Unix(60, 0), Step: time.Minute}, WithStatsResult(qs))
+			return err
+		}},
+	}
+	for _, call := range calls {
+		for _, tc := range tests {
+			t.Run(call.name+"/"+tc.name, func(t *testing.T) {
+				a := newStatsTestAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				})
 
-			qs := sentinel
-			_, _, _, err := a.Query(context.Background(), "1", time.Time{}, WithStatsResult(&qs))
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
-			}
-			if !reflect.DeepEqual(qs, sentinel) {
-				t.Fatalf("destination was modified: %+v", qs)
-			}
-		})
+				qs := sentinel
+				err := call.do(a, &qs)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
+				}
+				if !reflect.DeepEqual(qs, sentinel) {
+					t.Fatalf("destination was modified: %+v", qs)
+				}
+			})
+		}
 	}
 }
 
