@@ -190,6 +190,7 @@ func (qr *queryResult) UnmarshalJSON(b []byte) error {
 	v := struct {
 		Type   model.ValueType   `json:"resultType"`
 		Result gojson.RawMessage `json:"result"`
+		Stats  gojson.RawMessage `json:"stats"`
 	}{}
 
 	err := gojson.Unmarshal(b, &v)
@@ -220,6 +221,10 @@ func (qr *queryResult) UnmarshalJSON(b []byte) error {
 
 	default:
 		err = fmt.Errorf("unexpected value type %q", v.Type)
+	}
+	qr.stats = nil
+	if err == nil {
+		qr.decodeStats(v.Stats)
 	}
 	return err
 }

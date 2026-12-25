@@ -362,6 +362,14 @@ type queryResult struct {
 
 	// The decoded value.
 	v model.Value
+
+	// wantStats is set by Query and QueryRange when WithStatsResult was
+	// given. Only then is data.stats decoded into stats.
+	wantStats bool
+	// stats holds data.stats once the result has been decoded, or nil if the
+	// response had no readable statistics. It is copied to the
+	// WithStatsResult destination only after the whole call succeeded.
+	stats *QueryStats
 }
 
 // TSDBResult contains the result from querying the tsdb endpoint.
@@ -748,6 +756,7 @@ type apiOptions struct {
 	lookbackDelta time.Duration
 	stats         StatsValue
 	limit         uint64
+	statsResult   *QueryStats
 }
 
 type Option func(c *apiOptions)
@@ -770,6 +779,7 @@ func WithLookbackDelta(lookbackDelta time.Duration) Option {
 }
 
 // WithStats can be used to provide an optional per step stats for Query and QueryRange.
+// It only sets the request parameter; use WithStatsResult to receive the statistics.
 // This URL variable is not documented on Prometheus HTTP API.
 // https://github.com/prometheus/prometheus/blob/e04913aea2792a5c8bc7b3130c389ca1b027dd9b/promql/engine.go#L162-L167
 func WithStats(stats StatsValue) Option {
@@ -786,12 +796,19 @@ func WithLimit(limit uint64) Option {
 	}
 }
 
-func addOptionalURLParams(q url.Values, opts []Option) url.Values {
+func newAPIOptions(opts []Option) *apiOptions {
 	opt := &apiOptions{}
 	for _, o := range opts {
 		o(opt)
 	}
+	return opt
+}
 
+func addOptionalURLParams(q url.Values, opts []Option) url.Values {
+	return newAPIOptions(opts).addURLParams(q)
+}
+
+func (opt *apiOptions) addURLParams(q url.Values) url.Values {
 	if opt.timeout > 0 {
 		q.Set("timeout", formatDuration(opt.timeout))
 	}
@@ -813,29 +830,37 @@ func addOptionalURLParams(q url.Values, opts []Option) url.Values {
 
 func (h *httpAPI) Query(ctx context.Context, query string, ts time.Time, opts ...Option) (model.Value, Warnings, Infos, error) {
 	u := h.client.URL(epQuery, nil)
-	q := addOptionalURLParams(u.Query(), opts)
+	opt := newAPIOptions(opts)
+	q := opt.addURLParams(u.Query())
 
 	q.Set("query", query)
 	if !ts.IsZero() {
 		q.Set("time", formatTime(ts))
 	}
 
-	var qres queryResult
+	qres := queryResult{wantStats: opt.statsResult != nil}
 	_, warnings, infos, err := h.client.DoGetFallback(ctx, u, q, &qres)
+	if err == nil {
+		qres.storeStats(opt.statsResult)
+	}
 	return qres.v, warnings, infos, err
 }
 
 func (h *httpAPI) QueryRange(ctx context.Context, query string, r Range, opts ...Option) (model.Value, Warnings, Infos, error) {
 	u := h.client.URL(epQueryRange, nil)
-	q := addOptionalURLParams(u.Query(), opts)
+	opt := newAPIOptions(opts)
+	q := opt.addURLParams(u.Query())
 
 	q.Set("query", query)
 	q.Set("start", formatTime(r.Start))
 	q.Set("end", formatTime(r.End))
 	q.Set("step", formatDuration(r.Step))
 
-	var qres queryResult
+	qres := queryResult{wantStats: opt.statsResult != nil}
 	_, warnings, infos, err := h.client.DoGetFallback(ctx, u, q, &qres)
+	if err == nil {
+		qres.storeStats(opt.statsResult)
+	}
 	return qres.v, warnings, infos, err
 }
 
