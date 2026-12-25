@@ -28,6 +28,7 @@ var defaultValidations = []Validation{
 	validations.LintHistogramSummaryReserved,
 	validations.LintMetricTypeInName,
 	validations.LintReservedChars,
+	validations.LintReservedLabelPrefix,
 	validations.LintCamelCase,
 	validations.LintUnitAbbreviations,
 	validations.LintDuplicateMetric,
