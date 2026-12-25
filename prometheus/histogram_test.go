@@ -154,6 +154,22 @@ func TestHistogramNonMonotonicBuckets(t *testing.T) {
 	}
 }
 
+func TestConstHistogramNaNBuckets(t *testing.T) {
+	desc := NewDesc("test_const_histogram", "helpless", nil, nil)
+	testCases := map[string]map[float64]uint64{
+		"contain NaN": {1: 1, math.NaN(): 2, 3: 3},
+		"only NaN":    {math.NaN(): 1},
+	}
+	for name, buckets := range testCases {
+		if _, err := NewConstHistogram(desc, 3, 6.5, buckets); err == nil {
+			t.Errorf("Buckets %v: %s, but NewConstHistogram did not return an error.", buckets, name)
+		}
+		if _, err := NewConstHistogramWithCreatedTimestamp(desc, 3, 6.5, buckets, time.Now()); err == nil {
+			t.Errorf("Buckets %v: %s, but NewConstHistogramWithCreatedTimestamp did not return an error.", buckets, name)
+		}
+	}
+}
+
 func TestHistogramWithBucketLabel(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

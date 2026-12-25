@@ -1404,6 +1404,18 @@ func (h *constHistogram) Write(out *dto.Metric) error {
 	return nil
 }
 
+// validateConstHistogramBuckets returns an error if any of the given upper
+// bounds is NaN. A NaN bound cannot be exposed as a valid histogram bucket,
+// which is why the mutable histogram constructors reject it as well.
+func validateConstHistogramBuckets(buckets map[float64]uint64) error {
+	for upperBound := range buckets {
+		if math.IsNaN(upperBound) {
+			return errors.New("histogram buckets must not contain NaN")
+		}
+	}
+	return nil
+}
+
 // NewConstHistogram returns a metric representing a Prometheus histogram with
 // fixed values for the count, sum, and bucket counts. As those parameters
 // cannot be changed, the returned value does not implement the Histogram
@@ -1428,6 +1440,9 @@ func NewConstHistogram(
 		return nil, desc.err
 	}
 	if err := validateLabelValues(labelValues, len(desc.variableLabels.names)); err != nil {
+		return nil, err
+	}
+	if err := validateConstHistogramBuckets(buckets); err != nil {
 		return nil, err
 	}
 	return &constHistogram{
@@ -1468,6 +1483,9 @@ func NewConstHistogramWithCreatedTimestamp(
 		return nil, desc.err
 	}
 	if err := validateLabelValues(labelValues, len(desc.variableLabels.names)); err != nil {
+		return nil, err
+	}
+	if err := validateConstHistogramBuckets(buckets); err != nil {
 		return nil, err
 	}
 	return &constHistogram{
