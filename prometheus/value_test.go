@@ -471,7 +471,13 @@ func TestNewConstMetricWrite(t *testing.T) {
 			}
 
 			// Reuse a message with every type set to check that Write clears the others.
-			out := &dto.Metric{Counter: &dto.Counter{}, Gauge: &dto.Gauge{}, Untyped: &dto.Untyped{}}
+			out := &dto.Metric{
+				Counter:   &dto.Counter{},
+				Gauge:     &dto.Gauge{},
+				Untyped:   &dto.Untyped{},
+				Histogram: &dto.Histogram{},
+				Summary:   &dto.Summary{},
+			}
 			if err := m.Write(out); err != nil {
 				t.Fatal(err)
 			}
@@ -481,7 +487,8 @@ func TestNewConstMetricWrite(t *testing.T) {
 				got[1].GetName() != "label" || got[1].GetValue() != "l" {
 				t.Fatalf("unexpected label pairs: %v", got)
 			}
-			if (out.Counter != nil) != tc.counter || (out.Gauge != nil) != tc.gauge || (out.Untyped != nil) != tc.untyped {
+			if (out.Counter != nil) != tc.counter || (out.Gauge != nil) != tc.gauge || (out.Untyped != nil) != tc.untyped ||
+				out.Histogram != nil || out.Summary != nil {
 				t.Fatalf("unexpected types set: %v", out)
 			}
 			value := out.GetCounter().GetValue() + out.GetGauge().GetValue() + out.GetUntyped().GetValue()
