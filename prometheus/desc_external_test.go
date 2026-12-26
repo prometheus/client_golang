@@ -78,6 +78,32 @@ func TestDescDimensionHashDollarPrefixLabels(t *testing.T) {
 					ConstLabels: prometheus.Labels{"b": "2"},
 				}, []string{"a"}),
 			},
+			{
+				name: "plain ASCII const labels {a, b} vs const {a} and variable {b}",
+				first: prometheus.NewCounter(prometheus.CounterOpts{
+					Name:        "ascii_split_shift_total",
+					Help:        "Help.",
+					ConstLabels: prometheus.Labels{"a": "1", "b": "2"},
+				}),
+				second: prometheus.NewCounterVec(prometheus.CounterOpts{
+					Name:        "ascii_split_shift_total",
+					Help:        "Help.",
+					ConstLabels: prometheus.Labels{"a": "1"},
+				}, []string{"b"}),
+			},
+			{
+				name: "plain ASCII const {a, b} + variable {c} vs const {a} + variable {b, c}",
+				first: prometheus.NewCounterVec(prometheus.CounterOpts{
+					Name:        "ascii_split_shift_three_total",
+					Help:        "Help.",
+					ConstLabels: prometheus.Labels{"a": "1", "b": "2"},
+				}, []string{"c"}),
+				second: prometheus.NewCounterVec(prometheus.CounterOpts{
+					Name:        "ascii_split_shift_three_total",
+					Help:        "Help.",
+					ConstLabels: prometheus.Labels{"a": "1"},
+				}, []string{"b", "c"}),
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				reg := prometheus.NewPedanticRegistry()
