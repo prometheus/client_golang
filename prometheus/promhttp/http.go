@@ -350,7 +350,17 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 			encodingHeader = string(Identity)
 		}
 
-		defer closeWriter()
+		// If a panic occurs while encoding/writing, skip closing a gzip writer:
+		// its internal flate state may be inconsistent mid-write (calling Close
+		// can trigger a secondary index-out-of-range panic in compress/flate),
+		// and it must not be returned to gzipPool.
+		panicked := true
+		defer func() {
+			if panicked && encodingHeader == string(Gzip) {
+				return
+			}
+			closeWriter()
+		}()
 
 		// Set Content-Encoding only when data is compressed
 		if encodingHeader != string(Identity) {
@@ -415,15 +425,18 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 				mf = omitNonSuffixUnit(mf, escapingScheme)
 			}
 			if handleError(enc.Encode(mf)) {
+				panicked = false
 				return
 			}
 		}
 		if closer, ok := enc.(expfmt.Closer); ok {
 			// This in particular takes care of the final "# EOF\n" line for OpenMetrics.
 			if handleError(closer.Close()) {
+				panicked = false
 				return
 			}
 		}
+		panicked = false
 	})
 
 	if opts.Timeout <= 0 {
@@ -701,7 +714,11 @@ func negotiateEncodingWriter(r *http.Request, rw io.Writer, compressions []strin
 	case "gzip":
 		gz := gzipPool.Get().(*gzip.Writer)
 		gz.Reset(rw)
-		return gz, selected, func() { _ = gz.Close(); gzipPool.Put(gz) }, nil
+		return gz, selected, func() {
+			if err := gz.Close(); err == nil {
+				gzipPool.Put(gz)
+			}
+		}, nil
 	case "identity":
 		// This means the content is not compressed.
 		return rw, selected, func() {}, nil
