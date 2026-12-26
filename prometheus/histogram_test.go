@@ -156,17 +156,59 @@ func TestHistogramNonMonotonicBuckets(t *testing.T) {
 
 func TestConstHistogramNaNBuckets(t *testing.T) {
 	desc := NewDesc("test_const_histogram", "helpless", nil, nil)
+	wantErr := "histogram buckets must not contain NaN"
 	testCases := map[string]map[float64]uint64{
 		"contain NaN": {1: 1, math.NaN(): 2, 3: 3},
 		"only NaN":    {math.NaN(): 1},
 	}
 	for name, buckets := range testCases {
-		if _, err := NewConstHistogram(desc, 3, 6.5, buckets); err == nil {
-			t.Errorf("Buckets %v: %s, but NewConstHistogram did not return an error.", buckets, name)
+		_, err := NewConstHistogram(desc, 3, 6.5, buckets)
+		if err == nil {
+			t.Fatalf("Buckets %v: %s, but NewConstHistogram did not return an error.", buckets, name)
 		}
-		if _, err := NewConstHistogramWithCreatedTimestamp(desc, 3, 6.5, buckets, time.Now()); err == nil {
-			t.Errorf("Buckets %v: %s, but NewConstHistogramWithCreatedTimestamp did not return an error.", buckets, name)
+		if err.Error() != wantErr {
+			t.Errorf("Buckets %v: %s, got error %q, want %q", buckets, name, err, wantErr)
 		}
+		if _, err := NewConstHistogramWithCreatedTimestamp(desc, 3, 6.5, buckets, time.Now()); err == nil || err.Error() != wantErr {
+			t.Errorf("Buckets %v: %s, got error %v, want %q", buckets, name, err, wantErr)
+		}
+	}
+}
+
+func TestConstHistogramValidBucketsAccepted(t *testing.T) {
+	desc := NewDesc("test_const_histogram", "helpless", nil, nil)
+	for name, buckets := range map[string]map[float64]uint64{
+		"empty":     {},
+		"with +Inf": {1: 1, 2: 2, math.Inf(1): 3},
+		"plain":     {1: 1, 2: 2},
+		"nil map":   nil,
+	} {
+		if _, err := NewConstHistogram(desc, 3, 6.5, buckets); err != nil {
+			t.Errorf("Buckets %v: %s, NewConstHistogram returned %v, want no error", buckets, name, err)
+		}
+		if _, err := NewConstHistogramWithCreatedTimestamp(desc, 3, 6.5, buckets, time.Now()); err != nil {
+			t.Errorf("Buckets %v: %s, NewConstHistogramWithCreatedTimestamp returned %v, want no error", buckets, name, err)
+		}
+	}
+}
+
+func TestMustConstHistogramPanicsOnNaNBuckets(t *testing.T) {
+	desc := NewDesc("test_const_histogram", "helpless", nil, nil)
+	buckets := map[float64]uint64{math.NaN(): 1}
+	for name, f := range map[string]func(){
+		"MustNewConstHistogram": func() { MustNewConstHistogram(desc, 3, 6.5, buckets) },
+		"MustNewConstHistogramWithCreatedTimestamp": func() {
+			MustNewConstHistogramWithCreatedTimestamp(desc, 3, 6.5, buckets, time.Now())
+		},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not panic for a NaN bucket bound", name)
+				}
+			}()
+			f()
+		}()
 	}
 }
 

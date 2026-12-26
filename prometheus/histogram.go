@@ -1428,7 +1428,8 @@ func validateConstHistogramBuckets(buckets map[float64]uint64) error {
 // bucket. The +Inf bucket is implicit, and its value is equal to the provided count.
 //
 // NewConstHistogram returns an error if the length of labelValues is not
-// consistent with the variable labels in Desc or if Desc is invalid.
+// consistent with the variable labels in Desc, if Desc is invalid, or if
+// buckets contains a NaN upper bound.
 func NewConstHistogram(
 	desc *Desc,
 	count uint64,
@@ -1470,7 +1471,9 @@ func MustNewConstHistogram(
 	return m
 }
 
-// NewConstHistogramWithCreatedTimestamp does the same thing as NewConstHistogram but sets the created timestamp.
+// NewConstHistogramWithCreatedTimestamp does the same thing as NewConstHistogram
+// but sets the created timestamp. It returns the same errors, including for a
+// NaN upper bound in buckets.
 func NewConstHistogramWithCreatedTimestamp(
 	desc *Desc,
 	count uint64,
