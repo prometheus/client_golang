@@ -1968,7 +1968,7 @@ func TestHandlerForTransactionalGzipPanicDoesNotCloseOrRepool(t *testing.T) {
 			handler.ServeHTTP(pw, req)
 		}()
 
-		if recovered != sentinel {
+		if errVal, ok := recovered.(error); !ok || !errors.Is(errVal, sentinel) {
 			t.Fatalf("recovered panic = %v, want %v", recovered, sentinel)
 		}
 		if pw.writeCalls != 2 {
@@ -2090,8 +2090,9 @@ func TestHandlerForTransactionalConcurrentGzipScrapes(t *testing.T) {
 					pw := &panicAfterNResponseWriter{panicOnCall: 2, panicVal: sentinel}
 					func() {
 						defer func() {
-							if r := recover(); r != sentinel {
-								errCh <- fmt.Errorf("worker %d iter %d: recovered %v, want %v", id, i, r, sentinel)
+							r := recover()
+							if errVal, ok := r.(error); !ok || !errors.Is(errVal, sentinel) {
+								errCh <- fmt.Errorf("worker %d iter %d: recovered %v, want %w", id, i, r, sentinel)
 							}
 						}()
 						handler.ServeHTTP(pw, req)
@@ -2110,7 +2111,7 @@ func TestHandlerForTransactionalConcurrentGzipScrapes(t *testing.T) {
 					}
 					body, err := readCompressedBody(rr.Body, Gzip)
 					if err != nil {
-						errCh <- fmt.Errorf("worker %d iter %d: decompress error: %v", id, i, err)
+						errCh <- fmt.Errorf("worker %d iter %d: decompress error: %w", id, i, err)
 						continue
 					}
 					if !strings.Contains(body, "concurrent_gzip_metric") {
