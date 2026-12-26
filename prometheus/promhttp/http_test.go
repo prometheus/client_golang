@@ -1881,3 +1881,249 @@ func TestCoalesceGatherCallersGetDistinctSlices(t *testing.T) {
 		t.Error("callers share a slice backing array; each caller must get its own copy")
 	}
 }
+
+type panicAfterNResponseWriter struct {
+	header      http.Header
+	panicOnCall int
+	writeCalls  int
+	panicVal    any
+}
+
+func (w *panicAfterNResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *panicAfterNResponseWriter) WriteHeader(int) {}
+
+func (w *panicAfterNResponseWriter) Write(p []byte) (int, error) {
+	w.writeCalls++
+	if w.writeCalls >= w.panicOnCall {
+		panic(w.panicVal)
+	}
+	return len(p), nil
+}
+
+type errResponseWriter struct {
+	header http.Header
+	err    error
+}
+
+func (w *errResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *errResponseWriter) WriteHeader(int) {}
+
+func (w *errResponseWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+// TestHandlerForTransactionalGzipPanicDoesNotCloseOrRepool verifies that when
+// writing to a gzip response panics mid-encode in HandlerForTransactional,
+// defer unwinding does not invoke gz.Close() on the potentially inconsistent
+// flate state (avoiding secondary panics in compress/flate) and does not return
+// the writer to gzipPool.
+func TestHandlerForTransactionalGzipPanicDoesNotCloseOrRepool(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	gv := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gzip_panic_regression_metric",
+		Help: "Large metric payload to force multiple gzip writes.",
+	}, []string{"series"})
+	reg.MustRegister(gv)
+	// Generate enough distinct label values to exceed flate's internal buffer
+	// and trigger multiple underlying ResponseWriter.Write calls during Encode
+	// before gz.Close is reached.
+	for i := range 2500 {
+		gv.WithLabelValues(fmt.Sprintf("s_%d_%x_%x", i, i*2654435761, i*2246822519)).Set(float64(i))
+	}
+
+	handler := HandlerForTransactional(&syncGatherCounter{g: reg}, HandlerOpts{
+		OfferedCompressions: []Compression{Gzip},
+	})
+
+	t.Run("mid-write panic skips gz.Close on unwind", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.Header.Set(acceptHeader, string(expfmt.NewFormat(expfmt.TypeProtoDelim)))
+		req.Header.Set(acceptEncodingHeader, string(Gzip))
+
+		// Panic on the second Write call (after the 10-byte gzip header has been
+		// written, while flate is actively deflating metric blocks).
+		sentinel := errors.New("simulated mid-write panic")
+		pw := &panicAfterNResponseWriter{
+			panicOnCall: 2,
+			panicVal:    sentinel,
+		}
+
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			handler.ServeHTTP(pw, req)
+		}()
+
+		if recovered != sentinel {
+			t.Fatalf("recovered panic = %v, want %v", recovered, sentinel)
+		}
+		if pw.writeCalls != 2 {
+			t.Errorf("Write called %d times, want 2 (gz.Close must not run during panic unwinding)", pw.writeCalls)
+		}
+
+		// Subsequent gzip scrapes must succeed cleanly and decompress properly.
+		textReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		textReq.Header.Set(acceptHeader, acceptTextPlain)
+		textReq.Header.Set(acceptEncodingHeader, string(Gzip))
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, textReq)
+		if got, want := rr.Code, http.StatusOK; got != want {
+			t.Fatalf("subsequent scrape status = %d, want %d", got, want)
+		}
+		body, err := readCompressedBody(rr.Body, Gzip)
+		if err != nil {
+			t.Fatalf("failed to decompress subsequent gzip scrape: %v", err)
+		}
+		if !strings.Contains(body, "gzip_panic_regression_metric") {
+			t.Errorf("subsequent scrape body missing expected metric")
+		}
+	})
+
+	t.Run("PanicOnError with failing ResponseWriter propagates original error", func(t *testing.T) {
+		panicHandler := HandlerForTransactional(&syncGatherCounter{g: reg}, HandlerOpts{
+			OfferedCompressions: []Compression{Gzip},
+			ErrorHandling:       PanicOnError,
+		})
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.Header.Set(acceptHeader, acceptTextPlain)
+		req.Header.Set(acceptEncodingHeader, string(Gzip))
+
+		writeErr := errors.New("broken pipe")
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			panicHandler.ServeHTTP(&errResponseWriter{err: writeErr}, req)
+		}()
+
+		errVal, ok := recovered.(error)
+		if !ok || !errors.Is(errVal, writeErr) {
+			t.Fatalf("recovered panic = %v, want error wrapping %v", recovered, writeErr)
+		}
+	})
+}
+
+// TestNegotiateEncodingWriterGzipErrorDoesNotRepool verifies that a pooled
+// *gzip.Writer whose Close returns a write error is not returned to gzipPool.
+func TestNegotiateEncodingWriterGzipErrorDoesNotRepool(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set(acceptEncodingHeader, string(Gzip))
+
+	failRW := &errResponseWriter{err: errors.New("broken pipe")}
+	w, enc, closeWriter, err := negotiateEncodingWriter(req, failRW, []string{string(Gzip)})
+	if err != nil {
+		t.Fatalf("negotiateEncodingWriter returned error: %v", err)
+	}
+	if enc != string(Gzip) {
+		t.Fatalf("encoding = %q, want %q", enc, Gzip)
+	}
+	erroredGZ, ok := w.(*gzip.Writer)
+	if !ok {
+		t.Fatalf("writer type = %T, want *gzip.Writer", w)
+	}
+	if _, err := w.Write([]byte("metric_value 1\n")); err == nil {
+		t.Fatal("expected write error from failing ResponseWriter, got nil")
+	}
+	closeWriter()
+
+	// Drain any pooled writers and verify the errored writer was not re-pooled.
+	for range 8 {
+		next := gzipPool.Get().(*gzip.Writer)
+		if next == erroredGZ {
+			t.Fatal("errored *gzip.Writer was returned to gzipPool")
+		}
+	}
+}
+
+// TestHandlerForTransactionalConcurrentGzipScrapes exercises concurrent gzip
+// scrapes mixing normal responses, write errors, and mid-write panics under
+// -race to verify there are no data races or pool-corruption panics.
+func TestHandlerForTransactionalConcurrentGzipScrapes(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	gv := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "concurrent_gzip_metric",
+		Help: "Metric for concurrent gzip scrape stress test.",
+	}, []string{"id"})
+	reg.MustRegister(gv)
+	for i := range 100 {
+		gv.WithLabelValues(fmt.Sprintf("id_%03d_%s", i, strings.Repeat("y", 48))).Set(float64(i))
+	}
+
+	handler := HandlerForTransactional(&syncGatherCounter{g: reg}, HandlerOpts{
+		OfferedCompressions: []Compression{Gzip},
+		ErrorHandling:       HTTPErrorOnError,
+	})
+
+	const workers = 12
+	const iters = 25
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*iters)
+
+	for worker := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+				req.Header.Set(acceptHeader, acceptTextPlain)
+				req.Header.Set(acceptEncodingHeader, string(Gzip))
+
+				switch (id + i) % 4 {
+				case 0:
+					// Mid-write panic path.
+					sentinel := errors.New("concurrent write panic")
+					pw := &panicAfterNResponseWriter{panicOnCall: 2, panicVal: sentinel}
+					func() {
+						defer func() {
+							if r := recover(); r != sentinel {
+								errCh <- fmt.Errorf("worker %d iter %d: recovered %v, want %v", id, i, r, sentinel)
+							}
+						}()
+						handler.ServeHTTP(pw, req)
+					}()
+				case 1:
+					// Write error path.
+					ew := &errResponseWriter{err: errors.New("connection reset")}
+					handler.ServeHTTP(ew, req)
+				default:
+					// Healthy gzip scrape path.
+					rr := httptest.NewRecorder()
+					handler.ServeHTTP(rr, req)
+					if rr.Code != http.StatusOK {
+						errCh <- fmt.Errorf("worker %d iter %d: status %d, want 200", id, i, rr.Code)
+						continue
+					}
+					body, err := readCompressedBody(rr.Body, Gzip)
+					if err != nil {
+						errCh <- fmt.Errorf("worker %d iter %d: decompress error: %v", id, i, err)
+						continue
+					}
+					if !strings.Contains(body, "concurrent_gzip_metric") {
+						errCh <- fmt.Errorf("worker %d iter %d: missing expected metric in decompressed body", id, i)
+					}
+				}
+			}
+		}(worker)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}
