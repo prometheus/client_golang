@@ -181,6 +181,15 @@ func (m *constMetric) Desc() *Desc {
 	return m.desc
 }
 
+func (m *constMetric) prepare(out *dto.Metric) {
+	out.Label = m.labelPairs
+	out.Counter = nil
+	out.Gauge = nil
+	out.Untyped = nil
+	out.Histogram = nil
+	out.Summary = nil
+}
+
 type constCounter struct {
 	constMetric
 	counter dto.Counter
@@ -188,10 +197,8 @@ type constCounter struct {
 }
 
 func (m *constCounter) Write(out *dto.Metric) error {
-	out.Label = m.labelPairs
+	m.prepare(out)
 	out.Counter = &m.counter
-	out.Gauge = nil
-	out.Untyped = nil
 	return nil
 }
 
@@ -202,10 +209,8 @@ type constGauge struct {
 }
 
 func (m *constGauge) Write(out *dto.Metric) error {
-	out.Label = m.labelPairs
-	out.Counter = nil
+	m.prepare(out)
 	out.Gauge = &m.gauge
-	out.Untyped = nil
 	return nil
 }
 
@@ -216,9 +221,7 @@ type constUntyped struct {
 }
 
 func (m *constUntyped) Write(out *dto.Metric) error {
-	out.Label = m.labelPairs
-	out.Counter = nil
-	out.Gauge = nil
+	m.prepare(out)
 	out.Untyped = &m.untyped
 	return nil
 }
