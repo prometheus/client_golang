@@ -17,6 +17,7 @@ import (
 	"errors"
 	"math"
 	"math/rand"
+	randv2 "math/rand/v2"
 	"sort"
 	"sync"
 	"testing"
@@ -164,6 +165,145 @@ func TestSummaryObjectivesRange(t *testing.T) {
 				constructor.fn()
 			})
 		}
+	}
+}
+
+func TestSummaryQuantileZeroAndOne(t *testing.T) {
+	// Regression test for https://github.com/prometheus/client_golang/issues/2326:
+	// once the CKMS stream has flushed, the targeted invariant in
+	// beorn7/perks cannot bound quantile 0 and compresses away every sample
+	// except the largest, so quantile 0 used to report the maximum.
+	r := randv2.New(randv2.NewPCG(1, 2))
+	values := make([]float64, 10_000)
+	lo, hi := math.Inf(1), math.Inf(-1)
+	for i := range values {
+		values[i] = math.Round(math.Exp(8 + r.NormFloat64()))
+		lo, hi = min(lo, values[i]), max(hi, values[i])
+	}
+	repeated := make([]float64, 1000)
+	for i := range repeated {
+		repeated[i] = float64(i%201 - 100)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		objectives map[float64]float64
+		values     []float64
+		lo, hi     float64
+	}{
+		{
+			name:       "min and max objectives",
+			objectives: map[float64]float64{0: 0.001, 1: 0.001},
+			values:     values,
+			lo:         lo,
+			hi:         hi,
+		},
+		{
+			name:       "min objective only",
+			objectives: map[float64]float64{0: 0.001},
+			values:     values,
+			lo:         lo,
+			hi:         hi,
+		},
+		{
+			name:       "max objective only",
+			objectives: map[float64]float64{1: 0.001},
+			values:     values,
+			lo:         lo,
+			hi:         hi,
+		},
+		{
+			name:       "min and max next to a median objective",
+			objectives: map[float64]float64{0: 0.001, 0.5: 0.05, 1: 0.001},
+			values:     values,
+			lo:         lo,
+			hi:         hi,
+		},
+		{
+			name:       "negative and repeated values",
+			objectives: map[float64]float64{0: 0.001, 1: 0.001},
+			values:     repeated,
+			lo:         -100,
+			hi:         100,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSummary(SummaryOpts{
+				Name:       "test_summary",
+				Help:       "helpless",
+				Objectives: tc.objectives,
+			})
+			for _, v := range tc.values {
+				s.Observe(v)
+			}
+			out := &dto.Metric{}
+			if err := s.Write(out); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range out.GetSummary().GetQuantile() {
+				switch q.GetQuantile() {
+				case 0:
+					if got := q.GetValue(); got != tc.lo {
+						t.Errorf("quantile 0 = %v, want the minimum %v", got, tc.lo)
+					}
+				case 1:
+					if got := q.GetValue(); got != tc.hi {
+						t.Errorf("quantile 1 = %v, want the maximum %v", got, tc.hi)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSummaryQuantileZeroAndOneDecay(t *testing.T) {
+	const maxAge = 100 * time.Millisecond
+	now := time.Now()
+	s := NewSummary(SummaryOpts{
+		Name:       "test_summary",
+		Help:       "helpless",
+		MaxAge:     maxAge,
+		AgeBuckets: 10,
+		Objectives: map[float64]float64{0: 0.001, 0.5: 0.05, 1: 0.001},
+		now:        func() time.Time { return now },
+	})
+	write := func() []*dto.Quantile {
+		t.Helper()
+		out := &dto.Metric{}
+		if err := s.Write(out); err != nil {
+			t.Fatal(err)
+		}
+		return out.GetSummary().GetQuantile()
+	}
+
+	s.Observe(-5)
+	s.Observe(0)
+	s.Observe(10)
+	qs := write()
+	if got := qs[0].GetValue(); got != -5 {
+		t.Errorf("quantile 0 = %v, want -5", got)
+	}
+	if got := qs[2].GetValue(); got != 10 {
+		t.Errorf("quantile 1 = %v, want 10", got)
+	}
+
+	// Let all observations expire. Stale extrema must not be reported.
+	now = now.Add(2 * maxAge)
+	for _, q := range write() {
+		if !math.IsNaN(q.GetValue()) {
+			t.Errorf("quantile %v = %v, want NaN after expiration", q.GetQuantile(), q.GetValue())
+		}
+	}
+
+	// Extrema must be reset together with the expired age buckets.
+	s.Observe(3)
+	s.Observe(7)
+	qs = write()
+	if got := qs[0].GetValue(); got != 3 {
+		t.Errorf("quantile 0 = %v, want 3", got)
+	}
+	if got := qs[2].GetValue(); got != 7 {
+		t.Errorf("quantile 1 = %v, want 7", got)
 	}
 }
 

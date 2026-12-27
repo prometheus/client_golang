@@ -279,7 +279,7 @@ func newSummary(desc *Desc, opts SummaryOpts, labelValues ...string) Summary {
 	s.hotBufExpTime = s.headStreamExpTime
 
 	for i := uint32(0); i < opts.AgeBuckets; i++ {
-		s.streams = append(s.streams, s.newStream())
+		s.streams = append(s.streams, newSummaryStream(s.newStream()))
 	}
 	s.headStream = s.streams[0]
 
@@ -291,6 +291,32 @@ func newSummary(desc *Desc, opts SummaryOpts, labelValues ...string) Summary {
 	s.init(s) // Init self-collection.
 	s.createdTs = timestamppb.New(opts.now())
 	return s
+}
+
+// summaryStream wraps a quantile.Stream and additionally tracks the exact
+// minimum and maximum of the observations inserted into it. The CKMS stream in
+// github.com/beorn7/perks cannot bound quantile 0 (its targeted invariant
+// divides by the quantile) and only returns quantile 1 correctly by accident,
+// so the two extreme quantiles are answered from the tracked extrema.
+type summaryStream struct {
+	*quantile.Stream
+	min, max float64
+}
+
+func newSummaryStream(stream *quantile.Stream) *summaryStream {
+	return &summaryStream{Stream: stream, min: math.Inf(1), max: math.Inf(-1)}
+}
+
+func (s *summaryStream) Insert(v float64) {
+	s.Stream.Insert(v)
+	s.min = math.Min(s.min, v)
+	s.max = math.Max(s.max, v)
+}
+
+func (s *summaryStream) Reset() {
+	s.Stream.Reset()
+	s.min = math.Inf(1)
+	s.max = math.Inf(-1)
 }
 
 type summary struct {
@@ -314,9 +340,9 @@ type summary struct {
 
 	hotBuf, coldBuf []float64
 
-	streams                          []*quantile.Stream
+	streams                          []*summaryStream
 	streamDuration                   time.Duration
-	headStream                       *quantile.Stream
+	headStream                       *summaryStream
 	headStreamIdx                    int
 	headStreamExpTime, hotBufExpTime time.Time
 
@@ -359,9 +385,17 @@ func (s *summary) Write(out *dto.Metric) error {
 
 	for _, rank := range s.sortedObjectives {
 		var q float64
-		if s.headStream.Count() == 0 {
+		switch {
+		case s.headStream.Count() == 0:
 			q = math.NaN()
-		} else {
+		case rank == 0:
+			// The CKMS stream cannot bound quantile 0 and only returns
+			// quantile 1 correctly by accident, so answer the two extreme
+			// quantiles from the exact extrema tracked alongside the stream.
+			q = s.headStream.min
+		case rank == 1:
+			q = s.headStream.max
+		default:
 			q = s.headStream.Query(rank)
 		}
 		qs = append(qs, &dto.Quantile{
