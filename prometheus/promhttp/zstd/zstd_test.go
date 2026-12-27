@@ -16,6 +16,7 @@ package zstd
 import (
 	"bytes"
 	"io"
+	"runtime"
 	"testing"
 
 	kpzstd "github.com/klauspost/compress/zstd"
@@ -62,4 +63,27 @@ func TestZstdWriterRoundTrip(t *testing.T) {
 	if !bytes.Equal(out, in) {
 		t.Fatalf("round-trip mismatch: got %q, want %q", out, in)
 	}
+}
+
+func BenchmarkZstdWriter(b *testing.B) {
+	in := []byte("hello zstd")
+	var buf bytes.Buffer
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		buf.Reset()
+
+		w, closeFn, err := prominternal.NewZstdWriter(&buf)
+		if err != nil {
+			b.Fatalf("NewZstdWriter returned error: %v", err)
+		}
+
+		if _, err := w.Write(in); err != nil {
+			b.Fatalf("write failed: %v", err)
+		}
+		closeFn()
+	}
+
+	runtime.KeepAlive(&buf)
 }
