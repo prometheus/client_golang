@@ -383,7 +383,15 @@ func (s *summary) Write(out *dto.Metric) error {
 }
 
 func (s *summary) newStream() *quantile.Stream {
-	return quantile.NewTargeted(s.objectives)
+	// quantile.NewTargeted's invariant enforces a rank error of up to
+	// 2*epsilon (the targeted error function multiplies epsilon by two),
+	// while Objectives documents an absolute error of epsilon. Halve the
+	// epsilon handed to the stream so the documented bound holds.
+	targets := make(map[float64]float64, len(s.objectives))
+	for q, e := range s.objectives {
+		targets[q] = e / 2
+	}
+	return quantile.NewTargeted(targets)
 }
 
 // asyncFlush needs bufMtx locked.
