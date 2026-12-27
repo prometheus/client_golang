@@ -335,13 +335,17 @@ func ExponentialBuckets(start, factor float64, count int) []float64 {
 // and not included in the returned slice. The returned slice is meant to be
 // used for the Buckets field of HistogramOpts.
 //
-// The function panics if 'count' is 0 or negative, if 'min' is 0 or negative.
+// The function panics if 'count' is 0 or negative, if 'min' is 0 or negative,
+// or if 'max' is not greater than 'min' (for 'count' greater than 1).
 func ExponentialBucketsRange(minBucket, maxBucket float64, count int) []float64 {
 	if count < 1 {
 		panic("ExponentialBucketsRange count needs a positive count")
 	}
-	if minBucket <= 0 {
+	if minBucket <= 0 || math.IsNaN(minBucket) {
 		panic("ExponentialBucketsRange min needs to be greater than 0")
+	}
+	if math.IsNaN(maxBucket) || maxBucket < minBucket || (count > 1 && maxBucket == minBucket) {
+		panic("ExponentialBucketsRange max needs to be greater than min")
 	}
 
 	// Formula for exponential buckets.
@@ -352,8 +356,18 @@ func ExponentialBucketsRange(minBucket, maxBucket float64, count int) []float64 
 
 	// Now that we know growthFactor, solve for each bucket.
 	buckets := make([]float64, count)
-	for i := 1; i <= count; i++ {
-		buckets[i-1] = minBucket * math.Pow(growthFactor, float64(i-1))
+	if count > 1 && math.IsInf(growthFactor, 1) {
+		// The ratio max/min overflowed float64, so compute the buckets in
+		// log space instead of returning +Inf buckets.
+		logMin, logMax := math.Log(minBucket), math.Log(maxBucket)
+		for i := range buckets {
+			buckets[i] = math.Exp(logMin + (logMax-logMin)*float64(i)/float64(count-1))
+		}
+		buckets[0] = minBucket
+	} else {
+		for i := 1; i <= count; i++ {
+			buckets[i-1] = minBucket * math.Pow(growthFactor, float64(i-1))
+		}
 	}
 	// Rounding errors can leave the last bucket slightly off 'max', which
 	// would count an observation of exactly 'max' only in the +Inf bucket.
