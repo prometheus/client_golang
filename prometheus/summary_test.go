@@ -651,3 +651,41 @@ func TestSummaryWritePanicCausesCooldownDeadlock(t *testing.T) {
 		t.Fatal("Write timed out spinning in cooldown")
 	}
 }
+
+func TestSummaryObjectivesErrorBound(t *testing.T) {
+	const (
+		count  = 100000
+		target = 0.9
+		errE   = 0.05
+	)
+	now := time.Now()
+	s := NewSummary(SummaryOpts{
+		Name:       "objectives_error",
+		Help:       "Test help.",
+		Objectives: map[float64]float64{target: errE},
+		now:        func() time.Time { return now },
+	})
+	// Shuffled observations are the case from the report: when the stream is
+	// fed the configured epsilon directly, the estimate drifts outside the
+	// documented bound.
+	vals := make([]float64, count)
+	for i := range vals {
+		vals[i] = float64(i + 1)
+	}
+	rng := rand.New(rand.NewSource(1))
+	rng.Shuffle(len(vals), func(i, j int) { vals[i], vals[j] = vals[j], vals[i] })
+	for _, v := range vals {
+		s.Observe(v)
+	}
+
+	out := &dto.Metric{}
+	if err := s.Write(out); err != nil {
+		t.Fatal(err)
+	}
+	value := out.GetSummary().GetQuantile()[0].GetValue()
+	// Values are 1..count, so value v sits at the v/count quantile.
+	reported := value / count
+	if diff := math.Abs(reported - target); diff > errE {
+		t.Fatalf("quantile %v reported as %v quantile, outside the documented error %v", target, reported, errE)
+	}
+}
