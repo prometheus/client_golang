@@ -16,11 +16,12 @@
 package prometheus
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -47,29 +48,36 @@ const (
 	nstatMsgTypeAddAllSrcs uint32 = 1002
 	nstatMsgTypeQuerySrc   uint32 = 1004
 
-	nstatMsgTypeSuccess   uint32 = 0
-	nstatMsgTypeError     uint32 = 1
-	nstatMsgTypeSrcAdded  uint32 = 10001
-	nstatMsgTypeSrcCounts uint32 = 10004
+	nstatMsgTypeSuccess    uint32 = 0
+	nstatMsgTypeError      uint32 = 1
+	nstatMsgTypeSrcRemoved uint32 = 10002
+	nstatMsgTypeSrcCounts  uint32 = 10004
+	nstatMsgTypeSrcUpdate  uint32 = 10006
 
-	// NSTAT_FILTER_SPECIFIC_USER_BY_PID from bsd/net/ntstat.h. The filter is a 64-bit
-	// mask. Older XNU headers defined this bit as 0x01000000, which current XNU uses
-	// for the unrelated NSTAT_FILTER_CONN_HAS_NET_ACCESS and which therefore does not
-	// select a pid at all. With the correct mask the kernel reports zero counts for
-	// the sources of every other process.
+	// Set in a request, it allows the kernel to answer a query for all sources in
+	// fragments. Set in the SUCCESS response, it means that sources are left and
+	// that the query has to be repeated with the same context.
+	nstatMsgHdrFlagContinuation uint16 = 1 << 1
+
+	// The 64-bit filter mask from bsd/net/ntstat.h. Older XNU headers defined the pid
+	// filter as 0x01000000, which current XNU uses for something unrelated.
+	// SUPPRESS_SRC_ADDED silences the notification for every socket on the machine.
+	// It also makes the kernel report the final counts of a closed socket as
+	// SRC_UPDATE instead of SRC_COUNTS.
+	nstatFilterSuppressSrcAdded  uint64 = 0x00100000
 	nstatFilterSpecificUserByPid uint64 = 0x100000000
 
-	// Request contexts, echoed back by the kernel in the responses to that request.
-	nstatContextAddAllSrcs uint64 = 1
-	nstatContextQuerySrc   uint64 = 2
+	// NSTAT_SRC_REF_ALL, addresses all sources of the client in a query.
+	nstatSrcRefAll = ^uint64(0)
 
-	nstatReadTimeout = 2 * time.Second
+	// Upper bound for one request including all fragments of the response, so that a
+	// stalled kernel can't hang a collection.
+	nstatRequestTimeout = 2 * time.Second
 
-	// The kernel queues one datagram per source while enumerating them, and silently
-	// drops whatever does not fit into the receive buffer. The default of 8 KiB holds
-	// only ~190 sources, which is less than the number of sockets on a typical
-	// machine, so the buffer has to be enlarged to not undercount.
-	nstatRecvBufSize = 4 << 20
+	// The kernel drops messages that do not fit into the receive buffer. The default
+	// of 8 KiB is smaller than a single fragment of a query response (up to 100
+	// sources of 144 bytes). The rest is headroom for bursts of closed sockets.
+	nstatRecvBufSize = 1 << 20
 
 	// Large enough for any message (MAX_NSTAT_MSG_HDR_LENGTH in ntstat.h is 65532).
 	nstatReadBufSize = 64 << 10
@@ -93,22 +101,19 @@ type nstatMsgAddAllSrcs struct {
 	TargetUUID [16]byte
 }
 
-// nstatMsgSrcAdded mirrors the leading fields of struct nstat_msg_src_added.
-// The trailing Provider and Reserved fields are present on the wire but unused
-// here, so binary.Read simply leaves them unread.
-type nstatMsgSrcAdded struct {
+type nstatMsgQuerySrcReq struct {
 	Hdr    nstatMsgHdr
 	SrcRef uint64
 }
 
-type nstatMsgQuerySrcReq struct {
+type nstatMsgSrcRemoved struct {
 	Hdr    nstatMsgHdr
 	SrcRef uint64
 }
 
 // nstatCounts mirrors the leading fields of struct nstat_counts. The real struct
 // has more trailing fields (retransmits, RTT estimates, etc.). Only the byte
-// counters are needed, and binary.Read leaves the rest of the message unread, so
+// counters are needed, and decoding leaves the rest of the message unread, so
 // trimming here avoids coupling to the full XNU layout.
 type nstatCounts struct {
 	RxPackets uint64
@@ -117,6 +122,8 @@ type nstatCounts struct {
 	TxBytes   uint64
 }
 
+// nstatMsgSrcCounts mirrors struct nstat_msg_src_counts and the leading fields of
+// struct nstat_msg_src_update, which are laid out identically.
 type nstatMsgSrcCounts struct {
 	Hdr        nstatMsgHdr
 	SrcRef     uint64
@@ -131,15 +138,143 @@ type nstatMsgErr struct {
 	Error uint32
 }
 
-// nstatClient is a connection to the network statistics control socket. It is not
-// safe for concurrent use.
+// nstatTotals accumulates the byte counters of the sockets of this process from
+// the messages of the kernel. The total never decreases, because the last known
+// counts of a socket are kept after it was closed. It is not safe for concurrent use.
+type nstatTotals struct {
+	closedRx, closedTx uint64
+	// Last known counts of the open sockets by source reference.
+	active map[uint64]nstatCounts
+	// Sources removed since the start of the current query. The kernel may deliver
+	// counts that it collected for a source after the removal of that source, which
+	// would count the socket twice. It is nil if no query is running.
+	removed map[uint64]struct{}
+}
+
+// update records the current counts of an open socket.
+func (t *nstatTotals) update(srcRef uint64, counts nstatCounts) {
+	if _, ok := t.removed[srcRef]; !ok {
+		t.active[srcRef] = counts
+	}
+}
+
+// remove retires a closed socket. If the kernel had to drop the final counts, the
+// ones of the last query are used.
+func (t *nstatTotals) remove(srcRef uint64) {
+	if counts, ok := t.active[srcRef]; ok {
+		t.closedRx += counts.RxBytes
+		t.closedTx += counts.TxBytes
+		delete(t.active, srcRef)
+	}
+	if t.removed != nil {
+		t.removed[srcRef] = struct{}{}
+	}
+}
+
+func (t *nstatTotals) sum() (rxBytes, txBytes uint64) {
+	rxBytes, txBytes = t.closedRx, t.closedTx
+	for _, counts := range t.active {
+		rxBytes += counts.RxBytes
+		txBytes += counts.TxBytes
+	}
+	return rxBytes, txBytes
+}
+
+// nstatReply is the outcome of a request.
+type nstatReply struct {
+	flags uint16
+	err   error
+}
+
+// nstatClient is a persistent subscription to the network statistics of the sockets
+// of this process. A goroutine started by newNstatClient reads all messages of the
+// kernel until the client is closed.
 type nstatClient struct {
-	fd  int
-	buf []byte
+	file *os.File
+	// Closed after the reader goroutine has stopped and readErr was set.
+	stopped chan struct{}
+	readErr error
+
+	// Serializes requests, the kernel only supports one fragmented query at a time.
+	requestMtx  sync.Mutex
+	lastContext uint64
+
+	// Protects the fields below, which are shared with the reader goroutine.
+	mtx            sync.Mutex
+	totals         nstatTotals
+	pendingContext uint64
+	// Receives the reply to the pending request, nil if there is none.
+	pendingReply chan nstatReply
+}
+
+// processNstat holds the subscription shared by all process collectors.
+var processNstat struct {
+	mtx    sync.Mutex
+	client *nstatClient
+}
+
+// getNetworkBytes returns the total bytes received and sent over the network by the
+// current process, summed across its TCP and UDP sockets. The totals never decrease.
+//
+// The first successful call subscribes to the statistics and starts a goroutine that
+// lives as long as the process. Sockets that were closed before that are not counted.
+// A failed subscription is retried by the next call. However, if an established
+// subscription breaks, all further calls fail, because a new one could not tell which
+// bytes were already counted.
+func getNetworkBytes() (rxBytes, txBytes uint64, err error) {
+	c, err := sharedNstatClient()
+	if err != nil {
+		return 0, 0, err
+	}
+	return c.networkBytes()
+}
+
+func sharedNstatClient() (*nstatClient, error) {
+	processNstat.mtx.Lock()
+	defer processNstat.mtx.Unlock()
+
+	if processNstat.client == nil {
+		c, err := newNstatClient()
+		if err != nil {
+			return nil, err
+		}
+		processNstat.client = c
+	}
+	return processNstat.client, nil
 }
 
 func newNstatClient() (*nstatClient, error) {
+	file, err := openNstatSocket()
+	if err != nil {
+		return nil, err
+	}
+
+	c := &nstatClient{
+		file:    file,
+		stopped: make(chan struct{}),
+		totals:  nstatTotals{active: map[uint64]nstatCounts{}},
+	}
+	go c.readLoop()
+
+	for _, provider := range []uint32{nstatProviderTCPKernel, nstatProviderUDPKernel} {
+		if err := c.subscribe(provider); err != nil {
+			c.close()
+			return nil, fmt.Errorf("nstat: subscribing to provider %d: %w", provider, err)
+		}
+	}
+	return c, nil
+}
+
+// openNstatSocket returns a connected control socket. It is in non-blocking mode, so
+// that waiting for messages is left to the runtime poller and does not block a thread.
+func openNstatSocket() (*os.File, error) {
+	// The socket stays open, so make sure that child processes do not inherit it.
+	syscall.ForkLock.RLock()
 	fd, err := unix.Socket(unix.AF_SYSTEM, unix.SOCK_DGRAM, 2 /* SYSPROTO_CONTROL */)
+	if err == nil {
+		unix.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("nstat: socket: %w", err)
 	}
@@ -161,164 +296,184 @@ func newNstatClient() (*nstatClient, error) {
 		return nil, fmt.Errorf("nstat: SO_RCVBUF: %w", err)
 	}
 
-	tv := unix.NsecToTimeval(nstatReadTimeout.Nanoseconds())
-	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+	if err := unix.SetNonblock(fd, true); err != nil {
 		unix.Close(fd)
-		return nil, fmt.Errorf("nstat: SO_RCVTIMEO: %w", err)
+		return nil, fmt.Errorf("nstat: O_NONBLOCK: %w", err)
 	}
-
-	return &nstatClient{fd: fd, buf: make([]byte, nstatReadBufSize)}, nil
+	return os.NewFile(uintptr(fd), netStatControlName), nil
 }
 
+// close ends the subscription and waits for the reader goroutine to stop.
 func (c *nstatClient) close() {
-	unix.Close(c.fd)
+	c.file.Close()
+	<-c.stopped
 }
 
-// getNetworkBytes returns the total bytes received and sent over the network
-// by the current process, summed across its TCP and UDP sockets.
-//
-// The result is a snapshot of the sockets that are alive at the time of the call.
-// The kernel forgets a socket once it is closed, so the bytes transferred by
-// short-lived sockets disappear from the total after they are closed.
-func getNetworkBytes() (rxBytes, txBytes uint64, err error) {
-	c, err := newNstatClient()
+// networkBytes refreshes the counts of the open sockets and returns the totals of
+// all sockets seen since the subscription.
+func (c *nstatClient) networkBytes() (rxBytes, txBytes uint64, err error) {
+	c.requestMtx.Lock()
+	defer c.requestMtx.Unlock()
+
+	c.mtx.Lock()
+	c.totals.removed = map[uint64]struct{}{}
+	c.mtx.Unlock()
+
+	err = c.queryAll()
+
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	c.totals.removed = nil
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("nstat: querying counts: %w", err)
 	}
-	defer c.close()
-
-	pid := int32(os.Getpid())
-	for _, provider := range []uint32{nstatProviderTCPKernel, nstatProviderUDPKernel} {
-		refs, err := c.subscribe(provider, pid)
-		if err != nil {
-			return 0, 0, fmt.Errorf("nstat: enumerating sources for provider %d: %w", provider, err)
-		}
-		for _, ref := range refs {
-			rx, tx, err := c.queryCounts(ref)
-			if err != nil {
-				return 0, 0, fmt.Errorf("nstat: querying source %d of provider %d: %w", ref, provider, err)
-			}
-			rxBytes += rx
-			txBytes += tx
-		}
-	}
-
+	rxBytes, txBytes = c.totals.sum()
 	return rxBytes, txBytes, nil
 }
 
-// subscribe subscribes to all sources of the given provider and returns their
-// references. The kernel replies with zero or more SRC_ADDED messages followed
-// by a SUCCESS message carrying the context of the request, which marks the end
-// of the enumeration. Counts of the sources not owned by pid are reported as zero.
-func (c *nstatClient) subscribe(provider uint32, pid int32) ([]uint64, error) {
+// subscribe subscribes to the sockets of this process known to the given provider,
+// including those created later.
+func (c *nstatClient) subscribe(provider uint32) error {
+	c.requestMtx.Lock()
+	defer c.requestMtx.Unlock()
+
+	c.lastContext++
 	req := nstatMsgAddAllSrcs{
-		Hdr:       nstatMsgHdr{Context: nstatContextAddAllSrcs, Type: nstatMsgTypeAddAllSrcs},
-		Filter:    nstatFilterSpecificUserByPid,
+		Hdr:       nstatMsgHdr{Context: c.lastContext, Type: nstatMsgTypeAddAllSrcs},
+		Filter:    nstatFilterSpecificUserByPid | nstatFilterSuppressSrcAdded,
 		Provider:  provider,
-		TargetPid: pid,
+		TargetPid: int32(os.Getpid()),
 	}
-	if err := c.send(&req, &req.Hdr); err != nil {
-		return nil, err
-	}
-
-	var (
-		refs []uint64
-		done bool
-	)
-	for !done {
-		err := c.readMsgs(func(hdr nstatMsgHdr, msg []byte) error {
-			switch hdr.Type {
-			case nstatMsgTypeSrcAdded:
-				var m nstatMsgSrcAdded
-				if err := decodeNstatMsg(msg, &m); err != nil {
-					return fmt.Errorf("decoding SRC_ADDED: %w", err)
-				}
-				refs = append(refs, m.SrcRef)
-			case nstatMsgTypeSuccess:
-				done = done || hdr.Context == nstatContextAddAllSrcs
-			case nstatMsgTypeError:
-				if hdr.Context == nstatContextAddAllSrcs {
-					return nstatKernelError(msg)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	return refs, nil
+	_, err := c.roundTrip(&req, &req.Hdr, time.Now().Add(nstatRequestTimeout))
+	return err
 }
 
-// queryCounts returns the byte counters of a single source. A source that has
-// been closed since it was enumerated is not an error, it simply has no counters
-// anymore.
-func (c *nstatClient) queryCounts(srcref uint64) (rxBytes, txBytes uint64, err error) {
-	req := nstatMsgQuerySrcReq{
-		Hdr:    nstatMsgHdr{Context: nstatContextQuerySrc, Type: nstatMsgTypeQuerySrc},
-		SrcRef: srcref,
-	}
-	if err := c.send(&req, &req.Hdr); err != nil {
-		return 0, 0, err
-	}
-
-	done := false
-	for !done {
-		err := c.readMsgs(func(hdr nstatMsgHdr, msg []byte) error {
-			switch hdr.Type {
-			case nstatMsgTypeSrcCounts:
-				var m nstatMsgSrcCounts
-				if err := decodeNstatMsg(msg, &m); err != nil {
-					return fmt.Errorf("decoding SRC_COUNTS: %w", err)
-				}
-				// A subscription also delivers unsolicited counts (e.g. when a
-				// source is closed), which carry a different context and may
-				// belong to another source.
-				if hdr.Context == nstatContextQuerySrc && m.SrcRef == srcref {
-					rxBytes, txBytes, done = m.Counts.RxBytes, m.Counts.TxBytes, true
-				}
-			case nstatMsgTypeError:
-				if hdr.Context != nstatContextQuerySrc {
-					return nil
-				}
-				err := nstatKernelError(msg)
-				if !errors.Is(err, unix.ENOENT) {
-					return err
-				}
-				done = true
-			}
-			return nil
-		})
+// queryAll makes the kernel send the counts of all open sockets of this process. They
+// were all handled by the reader goroutine when queryAll returns.
+func (c *nstatClient) queryAll() error {
+	// All fragments of a query share a context. It must not be reused by another query,
+	// as a late reply to a query that timed out could be mistaken for the current one.
+	c.lastContext++
+	deadline := time.Now().Add(nstatRequestTimeout)
+	for {
+		req := nstatMsgQuerySrcReq{
+			Hdr: nstatMsgHdr{
+				Context: c.lastContext,
+				Type:    nstatMsgTypeQuerySrc,
+				Flags:   nstatMsgHdrFlagContinuation,
+			},
+			SrcRef: nstatSrcRefAll,
+		}
+		flags, err := c.roundTrip(&req, &req.Hdr, deadline)
 		if err != nil {
-			return 0, 0, err
+			return err
+		}
+		if flags&nstatMsgHdrFlagContinuation == 0 {
+			return nil
 		}
 	}
-	return rxBytes, txBytes, nil
 }
 
-// send encodes msg and writes it to the socket after filling in the message length
-// of hdr, which must point to the header embedded in msg.
-func (c *nstatClient) send(msg any, hdr *nstatMsgHdr) error {
+// roundTrip sends msg after filling in the message length of hdr, which must point to
+// the header embedded in msg, and waits for the SUCCESS or ERROR message that carries
+// the same context. It returns the header flags of the former. The caller must hold
+// requestMtx.
+func (c *nstatClient) roundTrip(msg any, hdr *nstatMsgHdr, deadline time.Time) (flags uint16, err error) {
 	hdr.Length = uint16(binary.Size(msg))
-	buf := &bytes.Buffer{}
-	if err := binary.Write(buf, binary.LittleEndian, msg); err != nil {
-		return fmt.Errorf("nstat: encoding request: %w", err)
+	data, err := binary.Append(nil, binary.LittleEndian, msg)
+	if err != nil {
+		return 0, fmt.Errorf("encoding request: %w", err)
 	}
-	if _, err := unix.Write(c.fd, buf.Bytes()); err != nil {
-		return fmt.Errorf("nstat: write: %w", err)
+
+	reply := make(chan nstatReply, 1)
+	c.mtx.Lock()
+	c.pendingContext, c.pendingReply = hdr.Context, reply
+	c.mtx.Unlock()
+	defer func() {
+		c.mtx.Lock()
+		c.pendingReply = nil
+		c.mtx.Unlock()
+	}()
+
+	if _, err := c.file.Write(data); err != nil {
+		return 0, err
+	}
+
+	timeout := time.NewTimer(time.Until(deadline))
+	defer timeout.Stop()
+	select {
+	case r := <-reply:
+		return r.flags, r.err
+	case <-c.stopped:
+		return 0, c.readErr
+	case <-timeout.C:
+		return 0, errors.New("timeout waiting for the kernel")
+	}
+}
+
+// readLoop handles the messages of the kernel until reading fails, which includes the
+// client being closed.
+func (c *nstatClient) readLoop() {
+	defer close(c.stopped)
+
+	buf := make([]byte, nstatReadBufSize)
+	for {
+		n, err := c.file.Read(buf)
+		if err == nil {
+			err = c.handleDatagram(buf[:n])
+		}
+		if err != nil {
+			c.readErr = fmt.Errorf("reader stopped: %w", err)
+			// Without a reader the subscription is of no use.
+			c.file.Close()
+			return
+		}
+	}
+}
+
+func (c *nstatClient) handleDatagram(data []byte) error {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	return forEachNstatMsg(data, c.handleMsg)
+}
+
+// handleMsg updates the state of the client from a single message. The caller must
+// hold mtx.
+func (c *nstatClient) handleMsg(hdr nstatMsgHdr, msg []byte) error {
+	switch hdr.Type {
+	case nstatMsgTypeSrcCounts, nstatMsgTypeSrcUpdate:
+		var m nstatMsgSrcCounts
+		if err := decodeNstatMsg(msg, &m); err != nil {
+			return fmt.Errorf("decoding counts: %w", err)
+		}
+		c.totals.update(m.SrcRef, m.Counts)
+	case nstatMsgTypeSrcRemoved:
+		// This is also sent for the sockets of all other processes, which are not
+		// part of the totals.
+		var m nstatMsgSrcRemoved
+		if err := decodeNstatMsg(msg, &m); err != nil {
+			return fmt.Errorf("decoding SRC_REMOVED: %w", err)
+		}
+		c.totals.remove(m.SrcRef)
+	case nstatMsgTypeSuccess:
+		c.reply(hdr, nil)
+	case nstatMsgTypeError:
+		var m nstatMsgErr
+		if err := decodeNstatMsg(msg, &m); err != nil {
+			return fmt.Errorf("decoding ERROR: %w", err)
+		}
+		c.reply(hdr, fmt.Errorf("kernel returned an error: %w", unix.Errno(m.Error)))
 	}
 	return nil
 }
 
-// readMsgs reads one datagram from the control socket and calls fn for every
-// message in it. SO_RCVTIMEO is set once on the socket, so a stalled kernel
-// can't hang the collection forever.
-func (c *nstatClient) readMsgs(fn func(hdr nstatMsgHdr, msg []byte) error) error {
-	n, err := unix.Read(c.fd, c.buf)
-	if err != nil {
-		return fmt.Errorf("nstat: read: %w", err)
+// reply completes the pending request if hdr belongs to it.
+func (c *nstatClient) reply(hdr nstatMsgHdr, err error) {
+	if c.pendingReply != nil && c.pendingContext == hdr.Context {
+		// The channel is buffered and only used once, so this does not block.
+		c.pendingReply <- nstatReply{flags: hdr.Flags, err: err}
+		c.pendingReply = nil
 	}
-	return forEachNstatMsg(c.buf[:n], fn)
 }
 
 // forEachNstatMsg calls fn for every message in a datagram. The kernel may pack
@@ -328,11 +483,11 @@ func (c *nstatClient) readMsgs(fn func(hdr nstatMsgHdr, msg []byte) error) error
 func forEachNstatMsg(data []byte, fn func(hdr nstatMsgHdr, msg []byte) error) error {
 	for len(data) > 0 {
 		if len(data) < nstatMsgHdrSize {
-			return fmt.Errorf("nstat: short message (%d bytes)", len(data))
+			return fmt.Errorf("short message (%d bytes)", len(data))
 		}
 		var hdr nstatMsgHdr
-		if err := binary.Read(bytes.NewReader(data), binary.LittleEndian, &hdr); err != nil {
-			return fmt.Errorf("nstat: decoding header: %w", err)
+		if err := decodeNstatMsg(data, &hdr); err != nil {
+			return fmt.Errorf("decoding header: %w", err)
 		}
 		msgLen := int(hdr.Length)
 		if msgLen < nstatMsgHdrSize || msgLen > len(data) {
@@ -350,14 +505,6 @@ func forEachNstatMsg(data []byte, fn func(hdr nstatMsgHdr, msg []byte) error) er
 // decodeNstatMsg decodes the leading fields of msg into v. Trailing bytes of the
 // message that v does not cover are ignored.
 func decodeNstatMsg(msg []byte, v any) error {
-	return binary.Read(bytes.NewReader(msg), binary.LittleEndian, v)
-}
-
-// nstatKernelError converts an ERROR message into a Go error wrapping the errno.
-func nstatKernelError(msg []byte) error {
-	var m nstatMsgErr
-	if err := decodeNstatMsg(msg, &m); err != nil {
-		return fmt.Errorf("nstat: decoding ERROR: %w", err)
-	}
-	return fmt.Errorf("nstat: kernel returned an error: %w", unix.Errno(m.Error))
+	_, err := binary.Decode(msg, binary.LittleEndian, v)
+	return err
 }
