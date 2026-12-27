@@ -202,6 +202,46 @@ func TestDarwinNetworkBytesUDP(t *testing.T) {
 	checkNetworkBytes(t, rxBefore, txBefore, packets*packetSize)
 }
 
+// TestDarwinNetworkBytesDirection verifies that received and transmitted bytes are not
+// mixed up, which transfers within the process can't tell.
+func TestDarwinNetworkBytesDirection(t *testing.T) {
+	const packetSize = 1000
+
+	// Get a port that nobody listens on.
+	server, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := server.LocalAddr().String()
+	server.Close()
+
+	rxBefore, txBefore := networkBytesOrSkip(t)
+	client, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	var sent uint64
+	for range 50 {
+		// A write fails if it reports that an earlier packet was refused.
+		if _, err := client.Write(make([]byte, packetSize)); err == nil {
+			sent += packetSize
+		}
+	}
+	if sent == 0 {
+		t.Fatal("No packet was sent.")
+	}
+
+	rx, tx := networkBytesOrSkip(t)
+	if delta := tx - txBefore; delta < sent || delta > sent+sent/10 {
+		t.Errorf("Bytes transmitted changed by %d, want a value in [%d, %d].", delta, sent, sent+sent/10)
+	}
+	if delta := rx - rxBefore; delta > sent/10 {
+		t.Errorf("Bytes received changed by %d without receiving any data.", delta)
+	}
+}
+
 // TestDarwinNetworkBytesManySockets verifies that the counters are complete when the
 // process owns more sockets than the kernel reports in one response.
 func TestDarwinNetworkBytesManySockets(t *testing.T) {
@@ -301,6 +341,91 @@ func TestNstatClientStopped(t *testing.T) {
 	c.close()
 	if _, _, err := c.networkBytes(deadline); err == nil {
 		t.Error("Got no error after the subscription was closed.")
+	}
+}
+
+// TestNstatClientStoppedDuringQuery verifies that a collection does not wait for its
+// timeout if the subscription breaks in the meantime.
+func TestNstatClientStoppedDuringQuery(t *testing.T) {
+	c, kernel := newFakeNstatClient(t)
+	if err := kernel.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if _, err := kernel.Read(make([]byte, 1024)); err != nil {
+			t.Errorf("Reading the request failed: %v.", err)
+		}
+		// Too short for a message, which stops the reader.
+		if _, err := kernel.Write([]byte{0}); err != nil {
+			t.Errorf("Sending the reply failed: %v.", err)
+		}
+	})
+	_, _, err := c.networkBytes(time.Now().Add(5 * time.Second))
+	wg.Wait()
+	if err == nil || errors.Is(err, errNstatTimeout) {
+		t.Errorf("Got error %v, want the one that stopped the reader.", err)
+	}
+}
+
+// TestNstatClientSlowReader verifies that the receive buffer holds the final counts of
+// thousands of closed sockets while the reader goroutine does not get to run.
+func TestNstatClientSlowReader(t *testing.T) {
+	const (
+		// Every connection has two sockets.
+		conns   = 1500
+		perConn = 1000
+	)
+	c, err := newNstatClient(time.Now().Add(nstatCollectTimeout))
+	skipIfNstatDenied(t, err)
+	defer c.close()
+
+	conn, err := c.file.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		size       int
+		sockoptErr error
+	)
+	if err := conn.Control(func(fd uintptr) {
+		size, sockoptErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sockoptErr != nil {
+		t.Fatal(sockoptErr)
+	}
+	if size < nstatRecvBufSize {
+		t.Skipf("The system limits the receive buffer to %d bytes.", size)
+	}
+
+	rxBefore, txBefore, err := c.networkBytes(time.Now().Add(nstatCollectTimeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		// The reader needs the lock to handle messages.
+		c.mtx.Lock()
+		defer c.mtx.Unlock()
+		for range conns {
+			client, server := transferOverLoopback(t, perConn)
+			client.Close()
+			server.Close()
+		}
+	}()
+	rx, tx, err := c.networkBytes(time.Now().Add(nstatCollectTimeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, delta := range map[string]uint64{
+		"received":    rx - rxBefore,
+		"transmitted": tx - txBefore,
+	} {
+		if delta < conns*perConn {
+			t.Errorf("Bytes %s changed by %d, want at least %d.", name, delta, conns*perConn)
+		}
 	}
 }
 

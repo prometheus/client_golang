@@ -233,7 +233,8 @@ var processNstat struct {
 // bytes were already counted.
 //
 // The totals are too low if the kernel had to drop the final counts of closed sockets,
-// see nstatRecvBufSize.
+// see nstatRecvBufSize. If the receive buffer is full during a call, the counts of open
+// sockets may be dropped as well without an error. The next call makes up for those.
 func getNetworkBytes() (rxBytes, txBytes uint64, err error) {
 	deadline := time.Now().Add(nstatCollectTimeout)
 	c, err := sharedNstatClient(deadline)
@@ -444,7 +445,8 @@ func (c *nstatClient) roundTrip(msg any, hdr *nstatMsgHdr, deadline time.Time) (
 }
 
 // readLoop handles the messages of the kernel until reading fails, which includes the
-// client being closed.
+// client being closed. Its name is part of the documentation of
+// collectors.NewProcessCollector, which tells users of goleak how to ignore it.
 func (c *nstatClient) readLoop() {
 	defer close(c.stopped)
 

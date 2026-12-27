@@ -49,8 +49,13 @@ type ProcessCollectorOpts struct {
 //
 // On macOS, the first collection opens a socket and starts a goroutine to count
 // the network traffic of the process. Both are shared by all process collectors
-// and stay until the process exits. This has the following consequences:
+// and stay until the process exits. If a sandbox denies access to the socket,
+// the network metrics are left out without reporting an error. The goroutine has
+// the following consequences:
 //
+//   - It wakes up for every connection closed by any process on the machine, which
+//     costs a few percent of a CPU core at hundreds of closed connections per
+//     second.
 //   - Connections closed before the first collection are not counted. The traffic
 //     of closed connections may also be missing if the process closes thousands of
 //     them while it is starved of CPU time.
