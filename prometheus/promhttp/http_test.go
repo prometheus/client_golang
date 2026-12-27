@@ -566,6 +566,34 @@ func TestNegotiateEncodingWriter(t *testing.T) {
 			expectedCompression: "gzip",
 			err:                 nil,
 		},
+		{
+			name:                "test with zstd, gzip compression requested, zstd preferred",
+			offeredCompressions: defaultCompressions,
+			acceptEncoding:      "zstd;q=1.0,gzip;q=0.9",
+			expectedCompression: "zstd",
+			err:                 nil,
+		},
+		{
+			name:                "test with zstd, gzip compression requested, gzip preferred",
+			offeredCompressions: defaultCompressions,
+			acceptEncoding:      "zstd;q=0.9,gzip;q=1.0",
+			expectedCompression: "gzip",
+			err:                 nil,
+		},
+		{
+			name:                "test with zstd, gzip compression requested, zstd implicitly preferred",
+			offeredCompressions: defaultCompressions,
+			acceptEncoding:      "zstd,gzip;q=0.9",
+			expectedCompression: "zstd",
+			err:                 nil,
+		},
+		{
+			name:                "test with zstd, gzip compression requested, gzip implicitly preferred",
+			offeredCompressions: defaultCompressions,
+			acceptEncoding:      "zstd;q=0.9,gzip",
+			expectedCompression: "gzip",
+			err:                 nil,
+		},
 	}
 
 	for _, test := range testCases {
@@ -590,6 +618,77 @@ func TestNegotiateEncodingWriter(t *testing.T) {
 				t.Errorf("got gzip XFL byte %d, expected 4 (gzip.BestSpeed)", got)
 			}
 		}
+	}
+}
+
+func TestNegotiateEncodingWriter_ConcurrentRequests(t *testing.T) {
+	var defaultCompressions []string
+
+	for _, comp := range defaultCompressionFormats() {
+		defaultCompressions = append(defaultCompressions, string(comp))
+	}
+
+	expectedBody := `http_request_duration_seconds_total 42.0`
+
+	testCases := []struct {
+		name            string
+		compressionType Compression
+	}{
+		{
+			name:            "test with gzip compression",
+			compressionType: Gzip,
+		},
+		{
+			name:            "test with zstd compression",
+			compressionType: Zstd,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					const roundtrips = 16
+					for range roundtrips {
+						request, _ := http.NewRequest(http.MethodGet, "/", nil)
+						request.Header.Add(acceptEncodingHeader, string(test.compressionType))
+						rr := httptest.NewRecorder()
+
+						w, encodingHeader, closeWriter, err := negotiateEncodingWriter(request, rr, defaultCompressions)
+						if err != nil {
+							t.Errorf("unexpected error during encoding negotiation: %v", err)
+							return
+						}
+						closeWriterOnce := sync.OnceFunc(closeWriter)
+						defer closeWriterOnce()
+
+						if encodingHeader != string(test.compressionType) {
+							t.Errorf("got different compression type: %v, expected: %v", encodingHeader, test.compressionType)
+							return
+						}
+
+						_, err = io.Copy(w, strings.NewReader(expectedBody))
+						closeWriterOnce()
+						if err != nil {
+							t.Errorf("unexpected error during encoding: %v", err)
+							return
+						}
+
+						body, err := readCompressedBody(rr.Body, test.compressionType)
+						if err != nil {
+							t.Errorf("unexpected error during decoding: %v", err)
+							return
+						}
+
+						if body != expectedBody {
+							t.Errorf("got different body: %q, expected: %q", body, expectedBody)
+							return
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

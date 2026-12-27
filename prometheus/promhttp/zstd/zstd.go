@@ -26,22 +26,29 @@ package zstd
 
 import (
 	"io"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp/internal"
 )
 
+var zstdPool sync.Pool
+
 func init() {
 	// Enable zstd support
 	internal.NewZstdWriter = func(rw io.Writer) (_ io.Writer, closeWriter func(), _ error) {
 		// TODO(mrueg): Replace klauspost/compress with stdlib implementation once https://github.com/golang/go/issues/62513 is implemented, and move this package to be a no-op / backfill for older go versions.
-		z, err := zstd.NewWriter(rw, zstd.WithEncoderLevel(zstd.SpeedFastest))
-		if err != nil {
-			return nil, func() {}, err
+		z, ok := zstdPool.Get().(*zstd.Encoder)
+		if !ok {
+			var err error
+			z, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+			if err != nil {
+				return nil, func() {}, err
+			}
 		}
 
 		z.Reset(rw)
-		return z, func() { _ = z.Close() }, nil
+		return z, func() { _ = z.Close(); zstdPool.Put(z) }, nil
 	}
 }
