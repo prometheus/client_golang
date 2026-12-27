@@ -15,7 +15,9 @@ package zstd
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"math/rand"
 	"runtime"
 	"testing"
 
@@ -66,24 +68,63 @@ func TestZstdWriterRoundTrip(t *testing.T) {
 }
 
 func BenchmarkZstdWriter(b *testing.B) {
-	in := []byte("hello zstd")
-	var buf bytes.Buffer
-
-	b.ReportAllocs()
-
-	for b.Loop() {
-		buf.Reset()
-
-		w, closeFn, err := prominternal.NewZstdWriter(&buf)
-		if err != nil {
-			b.Fatalf("NewZstdWriter returned error: %v", err)
-		}
-
-		if _, err := w.Write(in); err != nil {
-			b.Fatalf("write failed: %v", err)
-		}
-		closeFn()
+	sizes := []struct {
+		name string
+		size int
+	}{
+		{
+			name: "small",
+			size: 1 << 10,
+		},
+		{
+			name: "medium",
+			size: 64 << 10,
+		},
+		{
+			name: "large",
+			size: 1 << 20,
+		},
 	}
 
-	runtime.KeepAlive(&buf)
+	for _, size := range sizes {
+		b.Run("size="+size.name, func(b *testing.B) {
+			var buf bytes.Buffer
+			copyBuf := make([]byte, 32*1024)
+
+			rnd := rand.New(rand.NewSource(1337))
+			in := make([]byte, 0, size.size)
+			for i := 0; i < size.size; i += 32 {
+				in = fmt.Appendf(in, "my_test_metric_%04d %012d", rnd.Int()%1e4, rnd.Int()%1e12)
+			}
+			if len(in) < size.size {
+				b.Fatalf("input too short: len(in)=%d, expected at least %d", len(in), size.size)
+			}
+			var r bytes.Reader
+
+			b.ResetTimer()
+			b.SetBytes(int64(len(in)))
+			b.ReportAllocs()
+
+			for b.Loop() {
+				r.Reset(in)
+				buf.Reset()
+
+				w, closeFn, err := prominternal.NewZstdWriter(&buf)
+				if err != nil {
+					b.Fatalf("NewZstdWriter returned error: %v", err)
+				}
+
+				n, err := io.CopyBuffer(w, &r, copyBuf)
+				closeFn()
+				if err != nil {
+					b.Fatalf("write failed: %v", err)
+				}
+				if n != int64(len(in)) {
+					b.Fatalf("incomplete write: n=%d, expected=%d", n, len(in))
+				}
+			}
+
+			runtime.KeepAlive(&buf)
+		})
+	}
 }
