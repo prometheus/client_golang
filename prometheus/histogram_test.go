@@ -457,6 +457,42 @@ func TestBuckets(t *testing.T) {
 			}
 		}
 	}
+
+	// Ranges whose ratio overflows float64 must still return finite buckets
+	// in increasing order, ending exactly at 'max'.
+	buckets := ExponentialBucketsRange(1e-300, 1e300, 5)
+	if buckets[0] != 1e-300 || buckets[len(buckets)-1] != 1e300 {
+		t.Errorf("exponential buckets range(1e-300, 1e300, 5): got %v, want lowest 1e-300 and highest 1e300", buckets)
+	}
+	for i, bucket := range buckets {
+		if math.IsNaN(bucket) || math.IsInf(bucket, 0) {
+			t.Errorf("exponential buckets range(1e-300, 1e300, 5): bucket %d is not finite: %v", i, bucket)
+		}
+		if i > 0 && bucket <= buckets[i-1] {
+			t.Errorf("exponential buckets range(1e-300, 1e300, 5): bucket %d (%v) is not greater than bucket %d (%v)", i, bucket, i-1, buckets[i-1])
+		}
+	}
+
+	// A 'max' that is not greater than 'min' cannot produce increasing
+	// buckets, so it must panic instead of returning unusable buckets.
+	for _, tc := range []struct {
+		minBucket, maxBucket float64
+		count                int
+	}{
+		{1, 1, 5},
+		{10, 1, 5},
+		{1, math.NaN(), 5},
+		{math.NaN(), 10, 5},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("exponential buckets range(%v, %v, %d): expected panic", tc.minBucket, tc.maxBucket, tc.count)
+				}
+			}()
+			ExponentialBucketsRange(tc.minBucket, tc.maxBucket, tc.count)
+		}()
+	}
 }
 
 func TestHistogramAtomicObserve(t *testing.T) {
