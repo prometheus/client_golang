@@ -140,7 +140,8 @@ func (c *processCollector) processCollect(ch chan<- Metric) {
 	if rxBytes, txBytes, err := getNetworkBytes(); err == nil {
 		ch <- MustNewConstMetric(c.inBytes, CounterValue, float64(rxBytes))
 		ch <- MustNewConstMetric(c.outBytes, CounterValue, float64(txBytes))
-	} else {
+	} else if !errors.Is(err, unix.EPERM) {
+		// Don't report an error when a sandbox denies access to the statistics.
 		c.reportError(ch, c.inBytes, err)
 		c.reportError(ch, c.outBytes, err)
 	}

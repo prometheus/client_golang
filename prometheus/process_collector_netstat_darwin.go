@@ -70,14 +70,17 @@ const (
 	// NSTAT_SRC_REF_ALL, addresses all sources of the client in a query.
 	nstatSrcRefAll = ^uint64(0)
 
-	// Upper bound for one request including all fragments of the response, so that a
-	// stalled kernel can't hang a collection.
-	nstatRequestTimeout = 2 * time.Second
+	// Upper bound for one collection including waiting for concurrent ones, so that a
+	// stalled kernel can't hang it.
+	nstatCollectTimeout = 2 * time.Second
 
-	// The kernel drops messages that do not fit into the receive buffer. The default
-	// of 8 KiB is smaller than a single fragment of a query response (up to 100
-	// sources of 144 bytes). The rest is headroom for bursts of closed sockets.
-	nstatRecvBufSize = 1 << 20
+	// The kernel drops messages that do not fit into the receive buffer. The minimum
+	// has to hold a fragment of a query response (up to 100 sources of 144 bytes),
+	// which is more than the default of 8 KiB. The rest is headroom for sockets that
+	// are closed faster than the reader goroutine gets to run, about 1000 per MiB. The
+	// kernel only uses the memory for queued messages.
+	nstatRecvBufSize    = 6 << 20
+	nstatMinRecvBufSize = 32 << 10
 
 	// Large enough for any message (MAX_NSTAT_MSG_HDR_LENGTH in ntstat.h is 65532).
 	nstatReadBufSize = 64 << 10
@@ -186,6 +189,9 @@ type nstatReply struct {
 	err   error
 }
 
+// errNstatTimeout is returned if the kernel does not answer in time.
+var errNstatTimeout = errors.New("timeout waiting for the kernel")
+
 // nstatClient is a persistent subscription to the network statistics of the sockets
 // of this process. A goroutine started by newNstatClient reads all messages of the
 // kernel until the client is closed.
@@ -199,12 +205,16 @@ type nstatClient struct {
 	requestMtx  sync.Mutex
 	lastContext uint64
 
+	// Receives the reply to the pending request. It is shared by all requests, because
+	// the reader goroutine must not use a channel created in a testing/synctest bubble,
+	// which the caller of a collection may run in.
+	replies chan nstatReply
+
 	// Protects the fields below, which are shared with the reader goroutine.
-	mtx            sync.Mutex
-	totals         nstatTotals
+	mtx    sync.Mutex
+	totals nstatTotals
+	// Context of the request waiting for a reply, 0 if there is none.
 	pendingContext uint64
-	// Receives the reply to the pending request, nil if there is none.
-	pendingReply chan nstatReply
 }
 
 // processNstat holds the subscription shared by all process collectors.
@@ -221,20 +231,24 @@ var processNstat struct {
 // A failed subscription is retried by the next call. However, if an established
 // subscription breaks, all further calls fail, because a new one could not tell which
 // bytes were already counted.
+//
+// The totals are too low if the kernel had to drop the final counts of closed sockets,
+// see nstatRecvBufSize.
 func getNetworkBytes() (rxBytes, txBytes uint64, err error) {
-	c, err := sharedNstatClient()
+	deadline := time.Now().Add(nstatCollectTimeout)
+	c, err := sharedNstatClient(deadline)
 	if err != nil {
 		return 0, 0, err
 	}
-	return c.networkBytes()
+	return c.networkBytes(deadline)
 }
 
-func sharedNstatClient() (*nstatClient, error) {
+func sharedNstatClient(deadline time.Time) (*nstatClient, error) {
 	processNstat.mtx.Lock()
 	defer processNstat.mtx.Unlock()
 
 	if processNstat.client == nil {
-		c, err := newNstatClient()
+		c, err := newNstatClient(deadline)
 		if err != nil {
 			return nil, err
 		}
@@ -243,26 +257,34 @@ func sharedNstatClient() (*nstatClient, error) {
 	return processNstat.client, nil
 }
 
-func newNstatClient() (*nstatClient, error) {
+// newNstatClient subscribes to the statistics of this process.
+func newNstatClient(deadline time.Time) (*nstatClient, error) {
 	file, err := openNstatSocket()
 	if err != nil {
 		return nil, err
 	}
 
-	c := &nstatClient{
-		file:    file,
-		stopped: make(chan struct{}),
-		totals:  nstatTotals{active: map[uint64]nstatCounts{}},
-	}
-	go c.readLoop()
-
+	c := startNstatClient(file)
 	for _, provider := range []uint32{nstatProviderTCPKernel, nstatProviderUDPKernel} {
-		if err := c.subscribe(provider); err != nil {
+		if err := c.subscribe(provider, deadline); err != nil {
 			c.close()
 			return nil, fmt.Errorf("nstat: subscribing to provider %d: %w", provider, err)
 		}
 	}
 	return c, nil
+}
+
+// startNstatClient returns a client without any subscriptions and starts its reader
+// goroutine. The client takes ownership of file.
+func startNstatClient(file *os.File) *nstatClient {
+	c := &nstatClient{
+		file:    file,
+		stopped: make(chan struct{}),
+		replies: make(chan nstatReply, 1),
+		totals:  nstatTotals{active: map[uint64]nstatCounts{}},
+	}
+	go c.readLoop()
+	return c
 }
 
 // openNstatSocket returns a connected control socket. It is in non-blocking mode, so
@@ -291,9 +313,16 @@ func openNstatSocket() (*os.File, error) {
 		return nil, fmt.Errorf("nstat: connect: %w", err)
 	}
 
-	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, nstatRecvBufSize); err != nil {
-		unix.Close(fd)
-		return nil, fmt.Errorf("nstat: SO_RCVBUF: %w", err)
+	// The maximum size is limited by the kern.ipc.maxsockbuf sysctl.
+	for size := nstatRecvBufSize; ; size /= 2 {
+		err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, size)
+		if err == nil {
+			break
+		}
+		if size/2 < nstatMinRecvBufSize {
+			unix.Close(fd)
+			return nil, fmt.Errorf("nstat: SO_RCVBUF: %w", err)
+		}
 	}
 
 	if err := unix.SetNonblock(fd, true); err != nil {
@@ -311,7 +340,7 @@ func (c *nstatClient) close() {
 
 // networkBytes refreshes the counts of the open sockets and returns the totals of
 // all sockets seen since the subscription.
-func (c *nstatClient) networkBytes() (rxBytes, txBytes uint64, err error) {
+func (c *nstatClient) networkBytes(deadline time.Time) (rxBytes, txBytes uint64, err error) {
 	c.requestMtx.Lock()
 	defer c.requestMtx.Unlock()
 
@@ -319,7 +348,7 @@ func (c *nstatClient) networkBytes() (rxBytes, txBytes uint64, err error) {
 	c.totals.removed = map[uint64]struct{}{}
 	c.mtx.Unlock()
 
-	err = c.queryAll()
+	err = c.queryAll(deadline)
 
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
@@ -333,7 +362,7 @@ func (c *nstatClient) networkBytes() (rxBytes, txBytes uint64, err error) {
 
 // subscribe subscribes to the sockets of this process known to the given provider,
 // including those created later.
-func (c *nstatClient) subscribe(provider uint32) error {
+func (c *nstatClient) subscribe(provider uint32, deadline time.Time) error {
 	c.requestMtx.Lock()
 	defer c.requestMtx.Unlock()
 
@@ -344,17 +373,16 @@ func (c *nstatClient) subscribe(provider uint32) error {
 		Provider:  provider,
 		TargetPid: int32(os.Getpid()),
 	}
-	_, err := c.roundTrip(&req, &req.Hdr, time.Now().Add(nstatRequestTimeout))
+	_, err := c.roundTrip(&req, &req.Hdr, deadline)
 	return err
 }
 
 // queryAll makes the kernel send the counts of all open sockets of this process. They
 // were all handled by the reader goroutine when queryAll returns.
-func (c *nstatClient) queryAll() error {
+func (c *nstatClient) queryAll(deadline time.Time) error {
 	// All fragments of a query share a context. It must not be reused by another query,
 	// as a late reply to a query that timed out could be mistaken for the current one.
 	c.lastContext++
-	deadline := time.Now().Add(nstatRequestTimeout)
 	for {
 		req := nstatMsgQuerySrcReq{
 			Hdr: nstatMsgHdr{
@@ -385,14 +413,18 @@ func (c *nstatClient) roundTrip(msg any, hdr *nstatMsgHdr, deadline time.Time) (
 		return 0, fmt.Errorf("encoding request: %w", err)
 	}
 
-	reply := make(chan nstatReply, 1)
 	c.mtx.Lock()
-	c.pendingContext, c.pendingReply = hdr.Context, reply
+	c.pendingContext = hdr.Context
 	c.mtx.Unlock()
 	defer func() {
 		c.mtx.Lock()
-		c.pendingReply = nil
+		c.pendingContext = 0
 		c.mtx.Unlock()
+		// Drop a reply that arrived after giving up, no other one can follow.
+		select {
+		case <-c.replies:
+		default:
+		}
 	}()
 
 	if _, err := c.file.Write(data); err != nil {
@@ -402,12 +434,12 @@ func (c *nstatClient) roundTrip(msg any, hdr *nstatMsgHdr, deadline time.Time) (
 	timeout := time.NewTimer(time.Until(deadline))
 	defer timeout.Stop()
 	select {
-	case r := <-reply:
+	case r := <-c.replies:
 		return r.flags, r.err
 	case <-c.stopped:
 		return 0, c.readErr
 	case <-timeout.C:
-		return 0, errors.New("timeout waiting for the kernel")
+		return 0, errNstatTimeout
 	}
 }
 
@@ -469,10 +501,11 @@ func (c *nstatClient) handleMsg(hdr nstatMsgHdr, msg []byte) error {
 
 // reply completes the pending request if hdr belongs to it.
 func (c *nstatClient) reply(hdr nstatMsgHdr, err error) {
-	if c.pendingReply != nil && c.pendingContext == hdr.Context {
-		// The channel is buffered and only used once, so this does not block.
-		c.pendingReply <- nstatReply{flags: hdr.Flags, err: err}
-		c.pendingReply = nil
+	if c.pendingContext != 0 && c.pendingContext == hdr.Context {
+		// This does not block, as the channel is buffered and empty at the start of a
+		// request, which only gets a single reply.
+		c.replies <- nstatReply{flags: hdr.Flags, err: err}
+		c.pendingContext = 0
 	}
 }
 

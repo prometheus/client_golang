@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -40,15 +41,46 @@ const (
 )
 
 // networkBytesOrSkip returns the network byte counters of the current process,
-// skipping the test if the statistics socket is not available (e.g. in a sandbox).
-func networkBytesOrSkip(t *testing.T) (rx, tx uint64) {
+// skipping the test only if a sandbox denies access to the statistics.
+func networkBytesOrSkip(t testing.TB) (rx, tx uint64) {
 	t.Helper()
 
 	rx, tx, err := getNetworkBytes()
-	if err != nil {
+	skipIfNstatDenied(t, err)
+	return rx, tx
+}
+
+// skipIfNstatDenied fails the test for any error but a denied access.
+func skipIfNstatDenied(t testing.TB, err error) {
+	t.Helper()
+
+	if errors.Is(err, unix.EPERM) {
 		t.Skipf("Network statistics are not available: %v.", err)
 	}
-	return rx, tx
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkNetworkBytes verifies that both counters increased by want since the given
+// values. The kernel counts the payload only, the tolerance is for other sockets of
+// the test binary.
+func checkNetworkBytes(t *testing.T, rxBefore, txBefore, want uint64) {
+	t.Helper()
+
+	rx, tx := networkBytesOrSkip(t)
+	if rx < rxBefore || tx < txBefore {
+		t.Fatalf("Counters decreased from %d/%d to %d/%d.", rxBefore, txBefore, rx, tx)
+	}
+	limit := want + want/10
+	for name, delta := range map[string]uint64{
+		"received":    rx - rxBefore,
+		"transmitted": tx - txBefore,
+	} {
+		if delta < want || delta > limit {
+			t.Errorf("Bytes %s changed by %d, want a value in [%d, %d].", name, delta, want, limit)
+		}
+	}
 }
 
 // transferOverLoopback sends n bytes through a new loopback TCP connection and
@@ -100,18 +132,7 @@ func TestDarwinNetworkBytes(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 
-	rxAfter, txAfter := networkBytesOrSkip(t)
-
-	// The upper bound only guards against counting more than this process did,
-	// the exact numbers include the protocol overhead of the kernel.
-	for name, delta := range map[string]int64{
-		"received":    int64(rxAfter) - int64(rxBefore),
-		"transmitted": int64(txAfter) - int64(txBefore),
-	} {
-		if delta < netstatTestBytes || delta > 4*netstatTestBytes {
-			t.Errorf("Bytes %s changed by %d, want a value in [%d, %d].", name, delta, netstatTestBytes, 4*netstatTestBytes)
-		}
-	}
+	checkNetworkBytes(t, rxBefore, txBefore, netstatTestBytes)
 }
 
 // TestDarwinNetworkBytesClosedSockets verifies that the bytes of a socket are counted
@@ -129,9 +150,8 @@ func TestDarwinNetworkBytesClosedSockets(t *testing.T) {
 			rxBefore, txBefore := networkBytesOrSkip(t)
 
 			client, server := transferOverLoopback(t, netstatTestBytes)
-			rxOpen, txOpen := rxBefore, txBefore
 			if tc.collectOpen {
-				rxOpen, txOpen = networkBytesOrSkip(t)
+				checkNetworkBytes(t, rxBefore, txBefore, netstatTestBytes)
 			}
 			client.Close()
 			server.Close()
@@ -139,18 +159,7 @@ func TestDarwinNetworkBytesClosedSockets(t *testing.T) {
 			// The second round makes sure that the final counts were handled, which the
 			// kernel sends independently of the collection.
 			for range 2 {
-				rx, tx := networkBytesOrSkip(t)
-				if rx < rxOpen || tx < txOpen {
-					t.Errorf("Counters decreased from %d/%d to %d/%d after closing the connection.", rxOpen, txOpen, rx, tx)
-				}
-				for name, delta := range map[string]uint64{
-					"received":    rx - rxBefore,
-					"transmitted": tx - txBefore,
-				} {
-					if delta < netstatTestBytes || delta >= 2*netstatTestBytes {
-						t.Errorf("Bytes %s changed by %d, want a value in [%d, %d).", name, delta, netstatTestBytes, 2*netstatTestBytes)
-					}
-				}
+				checkNetworkBytes(t, rxBefore, txBefore, netstatTestBytes)
 				time.Sleep(50 * time.Millisecond)
 			}
 		})
@@ -190,15 +199,7 @@ func TestDarwinNetworkBytesUDP(t *testing.T) {
 		}
 	}
 
-	rxAfter, txAfter := networkBytesOrSkip(t)
-	for name, delta := range map[string]uint64{
-		"received":    rxAfter - rxBefore,
-		"transmitted": txAfter - txBefore,
-	} {
-		if delta < packets*packetSize || delta >= 2*packets*packetSize {
-			t.Errorf("Bytes %s changed by %d, want a value in [%d, %d).", name, delta, packets*packetSize, 2*packets*packetSize)
-		}
-	}
+	checkNetworkBytes(t, rxBefore, txBefore, packets*packetSize)
 }
 
 // TestDarwinNetworkBytesManySockets verifies that the counters are complete when the
@@ -217,15 +218,7 @@ func TestDarwinNetworkBytesManySockets(t *testing.T) {
 		defer server.Close()
 	}
 
-	rxAfter, txAfter := networkBytesOrSkip(t)
-	for name, delta := range map[string]uint64{
-		"received":    rxAfter - rxBefore,
-		"transmitted": txAfter - txBefore,
-	} {
-		if delta < conns*perConn || delta >= 2*conns*perConn {
-			t.Errorf("Bytes %s changed by %d, want a value in [%d, %d).", name, delta, conns*perConn, 2*conns*perConn)
-		}
-	}
+	checkNetworkBytes(t, rxBefore, txBefore, conns*perConn)
 }
 
 // TestDarwinNetworkBytesConcurrent verifies that the counters never decrease and end up
@@ -272,15 +265,7 @@ func TestDarwinNetworkBytesConcurrent(t *testing.T) {
 		}
 	}()
 
-	rxAfter, txAfter := networkBytesOrSkip(t)
-	for name, delta := range map[string]uint64{
-		"received":    rxAfter - rxBefore,
-		"transmitted": txAfter - txBefore,
-	} {
-		if delta < conns*perConn || delta >= 2*conns*perConn {
-			t.Errorf("Bytes %s changed by %d, want a value in [%d, %d).", name, delta, conns*perConn, 2*conns*perConn)
-		}
-	}
+	checkNetworkBytes(t, rxBefore, txBefore, conns*perConn)
 }
 
 func BenchmarkDarwinNetworkBytes(b *testing.B) {
@@ -292,9 +277,7 @@ func BenchmarkDarwinNetworkBytes(b *testing.B) {
 				defer server.Close()
 			}
 			// Subscribe outside of the measurement.
-			if _, _, err := getNetworkBytes(); err != nil {
-				b.Skipf("Network statistics are not available: %v.", err)
-			}
+			networkBytesOrSkip(b)
 
 			b.ReportAllocs()
 			for b.Loop() {
@@ -309,25 +292,160 @@ func BenchmarkDarwinNetworkBytes(b *testing.B) {
 // TestNstatClientStopped verifies that a broken subscription is reported as an error
 // instead of blocking the collection or returning stale values.
 func TestNstatClientStopped(t *testing.T) {
-	c, err := newNstatClient()
-	if err != nil {
-		t.Skipf("Network statistics are not available: %v.", err)
-	}
-	if _, _, err := c.networkBytes(); err != nil {
+	deadline := time.Now().Add(nstatCollectTimeout)
+	c, err := newNstatClient(deadline)
+	skipIfNstatDenied(t, err)
+	if _, _, err := c.networkBytes(deadline); err != nil {
 		t.Fatal(err)
 	}
 	c.close()
-	if _, _, err := c.networkBytes(); err == nil {
+	if _, _, err := c.networkBytes(deadline); err == nil {
 		t.Error("Got no error after the subscription was closed.")
+	}
+}
+
+// TestDarwinNetworkBytesSynctest verifies that collecting works in a bubble if the
+// subscription was created outside of it.
+func TestDarwinNetworkBytesSynctest(t *testing.T) {
+	networkBytesOrSkip(t)
+	synctest.Test(t, func(t *testing.T) {
+		networkBytesOrSkip(t)
+	})
+	networkBytesOrSkip(t)
+}
+
+// newFakeNstatClient returns a client that talks to the returned file instead of the
+// kernel.
+func newFakeNstatClient(t *testing.T) (*nstatClient, *os.File) {
+	t.Helper()
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		if err := unix.SetNonblock(fd, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kernel := os.NewFile(uintptr(fds[1]), "kernel")
+	c := startNstatClient(os.NewFile(uintptr(fds[0]), "client"))
+	t.Cleanup(func() {
+		c.close()
+		kernel.Close()
+	})
+	return c, kernel
+}
+
+// TestNstatClientTimeout verifies that concurrent collections share their waiting time
+// if the kernel does not answer.
+func TestNstatClientTimeout(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	c, _ := newFakeNstatClient(t)
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, _, err := c.networkBytes(start.Add(timeout)); !errors.Is(err, errNstatTimeout) {
+				t.Errorf("Got error %v, want %v.", err, errNstatTimeout)
+			}
+		})
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed < timeout || elapsed > 4*timeout {
+		t.Errorf("Collections took %v, want about %v.", elapsed, timeout)
+	}
+}
+
+// TestNstatClientLateReply verifies that the reply to a query that timed out does not
+// complete the next one.
+func TestNstatClientLateReply(t *testing.T) {
+	c, kernel := newFakeNstatClient(t)
+	if err := kernel.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	readRequest := func() (hdr nstatMsgHdr) {
+		buf := make([]byte, 1024)
+		n, err := kernel.Read(buf)
+		if err != nil {
+			t.Errorf("Reading the request failed: %v.", err)
+			return hdr
+		}
+		if err := decodeNstatMsg(buf[:n], &hdr); err != nil {
+			t.Error(err)
+		}
+		return hdr
+	}
+	send := func(msg any) {
+		if _, err := kernel.Write(encodeNstatMsgs(t, msg)); err != nil {
+			t.Errorf("Sending the reply failed: %v.", err)
+		}
+	}
+
+	if _, _, err := c.networkBytes(time.Now().Add(50 * time.Millisecond)); !errors.Is(err, errNstatTimeout) {
+		t.Fatalf("Got error %v, want %v.", err, errNstatTimeout)
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		late, current := readRequest(), readRequest()
+		send(nstatMsgHdr{Context: late.Context, Type: nstatMsgTypeSuccess, Length: nstatMsgHdrSize})
+		// Give the client the chance to fall for it.
+		time.Sleep(50 * time.Millisecond)
+		send(nstatMsgSrcCounts{
+			Hdr:    nstatMsgHdr{Type: nstatMsgTypeSrcCounts, Length: 64},
+			SrcRef: 1,
+			Counts: nstatCounts{RxBytes: 10, TxBytes: 20},
+		})
+		send(nstatMsgHdr{Context: current.Context, Type: nstatMsgTypeSuccess, Length: nstatMsgHdrSize})
+	})
+	rx, tx, err := c.networkBytes(time.Now().Add(10 * time.Second))
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rx != 10 || tx != 20 {
+		t.Errorf("Got totals %d/%d, want 10/20.", rx, tx)
+	}
+}
+
+// TestDarwinNetworkBytesSandbox verifies that the metrics are left out without an error
+// if a sandbox denies access to the statistics.
+func TestDarwinNetworkBytesSandbox(t *testing.T) {
+	if os.Getenv(netstatHelperEnv) == "1" {
+		if _, _, err := getNetworkBytes(); !errors.Is(err, unix.EPERM) {
+			t.Fatalf("Got error %v, want %v.", err, unix.EPERM)
+		}
+		reg := NewRegistry()
+		reg.MustRegister(NewProcessCollector(ProcessCollectorOpts{ReportErrors: true}))
+		mfs, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mf := range mfs {
+			if strings.HasPrefix(mf.GetName(), "process_network_") {
+				t.Errorf("Got unexpected metric %s.", mf.GetName())
+			}
+		}
+		return
+	}
+
+	const profile = "(version 1)(allow default)(deny system-socket)"
+	if err := exec.Command("sandbox-exec", "-p", profile, "/usr/bin/true").Run(); err != nil {
+		t.Skipf("Sandboxes are not available: %v.", err)
+	}
+	cmd := exec.Command("sandbox-exec", "-p", profile, os.Args[0], "-test.run=^TestDarwinNetworkBytesSandbox$")
+	cmd.Env = append(os.Environ(), netstatHelperEnv+"=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("Sandboxed process failed: %v, output:\n%s", err, output)
 	}
 }
 
 // TestNstatSocketCloseOnExec verifies that child processes do not inherit the socket.
 func TestNstatSocketCloseOnExec(t *testing.T) {
 	f, err := openNstatSocket()
-	if err != nil {
-		t.Skipf("Network statistics are not available: %v.", err)
-	}
+	skipIfNstatDenied(t, err)
 	defer f.Close()
 
 	conn, err := f.SyscallConn()
@@ -422,8 +540,7 @@ func TestNstatClientHandleDatagram(t *testing.T) {
 	}
 
 	t.Run("reply to an earlier request is ignored", func(t *testing.T) {
-		reply := make(chan nstatReply, 1)
-		c := &nstatClient{pendingContext: 2, pendingReply: reply}
+		c := &nstatClient{pendingContext: 2, replies: make(chan nstatReply, 1)}
 		if err := c.handleDatagram(encodeNstatMsgs(t,
 			nstatMsgErr{Hdr: nstatMsgHdr{Context: 1, Type: nstatMsgTypeError, Length: 20}, Error: uint32(unix.EAGAIN)},
 			nstatMsgHdr{Context: 1, Type: nstatMsgTypeSuccess, Length: nstatMsgHdrSize},
@@ -431,7 +548,7 @@ func TestNstatClientHandleDatagram(t *testing.T) {
 		)); err != nil {
 			t.Fatal(err)
 		}
-		if r := <-reply; !errors.Is(r.err, unix.ENOBUFS) {
+		if r := <-c.replies; !errors.Is(r.err, unix.ENOBUFS) {
 			t.Errorf("Got error %v, want %v.", r.err, unix.ENOBUFS)
 		}
 	})
@@ -478,11 +595,11 @@ func TestDarwinNetworkBytesOtherProcesses(t *testing.T) {
 	rxAfter, txAfter := networkBytesOrSkip(t)
 
 	// The helper moved netstatTestBytes in each direction, none of it is ours.
-	for name, delta := range map[string]int64{
-		"received":    int64(rxAfter) - int64(rxBefore),
-		"transmitted": int64(txAfter) - int64(txBefore),
+	for name, delta := range map[string]uint64{
+		"received":    rxAfter - rxBefore,
+		"transmitted": txAfter - txBefore,
 	} {
-		if delta > netstatTestBytes/2 || delta < -netstatTestBytes/2 {
+		if delta > netstatTestBytes/10 {
 			t.Errorf("Bytes %s changed by %d while only another process transferred data.", name, delta)
 		}
 	}

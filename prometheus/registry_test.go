@@ -1847,8 +1847,8 @@ func TestGatherRejectsReservedLabelNames(t *testing.T) {
 
 func TestGatherDoesNotLeakGoroutines(t *testing.T) {
 	// Use goleak to verify that no unexpected goroutines are leaked during the test.
-	// Ignore those of earlier tests, as the process collector keeps one on Darwin.
-	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	// The process collector used by earlier tests keeps a goroutine on Darwin.
+	defer goleak.VerifyNone(t, goleak.IgnoreAnyFunction("github.com/prometheus/client_golang/prometheus.(*nstatClient).readLoop"))
 
 	// Create a new Prometheus registry without any default collectors.
 	reg := prometheus.NewRegistry()
