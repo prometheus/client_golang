@@ -1196,6 +1196,48 @@ func collectCount(c Collector) int {
 	return n
 }
 
+// Inject a panic inside the read section shared by TTL lookups and collection.
+type panicOnAccessMetric struct{ ttlMetric }
+
+func (panicOnAccessMetric) lastAccessed() int64 { panic("lastAccessed") }
+
+func TestMetricVecReleasesReadLockOnPanic(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		run  func(*MetricVec)
+	}{
+		{"Collect", func(v *MetricVec) { v.Collect(make(chan Metric, 1)) }},
+		{"GetMetricWithLabelValues", func(v *MetricVec) { _, _ = v.GetMetricWithLabelValues("a") }},
+		{"GetMetricWith", func(v *MetricVec) { _, _ = v.GetMetricWith(Labels{"id": "a"}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			v := V2.NewMetricVec(MetricVecOpts{
+				Desc:      NewDesc("test_read_lock", "Test metric.", []string{"id"}, nil),
+				NewMetric: func(...string) Metric { return panicOnAccessMetric{} },
+				TTL:       time.Minute,
+			})
+			if _, err := v.GetMetricWithLabelValues("a"); err != nil {
+				t.Fatal(err)
+			}
+
+			defer func() {
+				if got := recover(); got != "lastAccessed" {
+					t.Fatalf("expected lastAccessed panic, got %v", got)
+				}
+				// Check the writer without leaving a blocked goroutine on failure.
+				if !v.mtx.TryLock() {
+					t.Fatal("read lock still held after panic")
+				}
+				v.mtx.Unlock()
+			}()
+			tc.run(v)
+		})
+	}
+}
+
 func TestTTLCounterVec(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ttl := 100 * time.Millisecond

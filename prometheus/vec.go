@@ -423,7 +423,16 @@ func (m *metricMap) Describe(ch chan<- *Desc) {
 
 // Collect implements Collector.
 func (m *metricMap) Collect(ch chan<- Metric) {
+	for _, metric := range m.snapshot() {
+		ch <- metric
+	}
+}
+
+// snapshot releases the read lock before Collect sends any metrics.
+func (m *metricMap) snapshot() []Metric {
 	m.mtx.RLock()
+	defer m.mtx.RUnlock()
+
 	total := 0
 	for _, metrics := range m.metrics {
 		total += len(metrics)
@@ -443,11 +452,7 @@ func (m *metricMap) Collect(ch chan<- Metric) {
 			snapshot = append(snapshot, unwrapTTLMetric(metric.metric))
 		}
 	}
-	m.mtx.RUnlock()
-
-	for _, metric := range snapshot {
-		ch <- metric
-	}
+	return snapshot
 }
 
 func (m *metricMap) cleanupExpired() int {
@@ -655,26 +660,31 @@ func isCurried(index int, curry []curriedLabelValue) bool {
 	return false
 }
 
+func (m *metricMap) lookupWithLabelValues(
+	hash uint64, lvs []string, curry []curriedLabelValue,
+) (Metric, bool) {
+	m.mtx.RLock()
+	defer m.mtx.RUnlock()
+
+	metric, ok := m.getMetricWithHashAndLabelValues(hash, lvs, curry)
+	if !ok {
+		return nil, false
+	}
+	return m.keepOrTouch(metric)
+}
+
 // getOrCreateMetricWithLabelValues retrieves the metric by hash and label value
 // or creates it and returns the new one.
-//
-// This function holds the mutex.
 func (m *metricMap) getOrCreateMetricWithLabelValues(
 	hash uint64, lvs []string, curry []curriedLabelValue,
 ) Metric {
-	m.mtx.RLock()
-	metric, ok := m.getMetricWithHashAndLabelValues(hash, lvs, curry)
-	if ok {
-		metric, ok = m.keepOrTouch(metric)
-	}
-	m.mtx.RUnlock()
-	if ok {
+	if metric, ok := m.lookupWithLabelValues(hash, lvs, curry); ok {
 		return metric
 	}
 
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
-	metric, ok = m.getMetricWithHashAndLabelValues(hash, lvs, curry)
+	metric, ok := m.getMetricWithHashAndLabelValues(hash, lvs, curry)
 	if ok {
 		if metric, ok = m.keepOrTouch(metric); ok {
 			return metric
@@ -687,26 +697,31 @@ func (m *metricMap) getOrCreateMetricWithLabelValues(
 	return unwrapTTLMetric(metric)
 }
 
+func (m *metricMap) lookupWithLabels(
+	hash uint64, labels Labels, curry []curriedLabelValue,
+) (Metric, bool) {
+	m.mtx.RLock()
+	defer m.mtx.RUnlock()
+
+	metric, ok := m.getMetricWithHashAndLabels(hash, labels, curry)
+	if !ok {
+		return nil, false
+	}
+	return m.keepOrTouch(metric)
+}
+
 // getOrCreateMetricWithLabels retrieves the metric by hash and label value
 // or creates it and returns the new one.
-//
-// This function holds the mutex.
 func (m *metricMap) getOrCreateMetricWithLabels(
 	hash uint64, labels Labels, curry []curriedLabelValue,
 ) Metric {
-	m.mtx.RLock()
-	metric, ok := m.getMetricWithHashAndLabels(hash, labels, curry)
-	if ok {
-		metric, ok = m.keepOrTouch(metric)
-	}
-	m.mtx.RUnlock()
-	if ok {
+	if metric, ok := m.lookupWithLabels(hash, labels, curry); ok {
 		return metric
 	}
 
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
-	metric, ok = m.getMetricWithHashAndLabels(hash, labels, curry)
+	metric, ok := m.getMetricWithHashAndLabels(hash, labels, curry)
 	if ok {
 		if metric, ok = m.keepOrTouch(metric); ok {
 			return metric
