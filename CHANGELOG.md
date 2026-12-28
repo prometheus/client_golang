@@ -1,5 +1,6 @@
 ## Unreleased
 
+* [BUGFIX] promhttp: Fix `Accept-Encoding` quality parameter names being parsed case-sensitively instead of case-insensitively per RFC 9110.
 * [CHANGE] Change required go.mod version to 1.26 #2138
 * [FEATURE] testutil: Add GatherAndFormat to encode a subset of metrics from a Gatherer. #2091
 * [FEATURE] collectors: Add `WithGoCollectorIntegerByteBucketBounds` option, so byte-valued runtime histograms such as `go_gc_heap_allocs_by_size_bytes` expose integer bucket bounds (`le="24"` instead of `le="24.999999999999996"`). Off by default. #2230

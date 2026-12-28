@@ -39,6 +39,9 @@ var negotiateContentEncodingTests = []struct {
 	{"identity;q=0, gzip;q=0.5", []string{"identity", "gzip"}, "gzip"},
 	{"GZIP", []string{"identity", "gzip"}, "gzip"},
 	{"Zstd", []string{"identity", "gzip", "zstd"}, "zstd"},
+	{"zstd;Q=0.9, gzip;Q=0.5", []string{"gzip", "zstd"}, "zstd"},
+	{"*;q=1, gzip;Q=0", []string{"identity", "gzip"}, "identity"},
+	{"GZIP;Q=0.5", []string{"identity", "gzip"}, "gzip"},
 	{"*", []string{""}, ""},
 	{"*, gzip;q=0.5", []string{"", "gzip"}, ""},
 }
