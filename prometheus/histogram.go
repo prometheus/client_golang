@@ -860,14 +860,19 @@ func (h *histogram) Write(out *dto.Metric) error {
 			his.Bucket[i].Exemplar = e.(*dto.Exemplar)
 		}
 	}
-	// If there is an exemplar for the +Inf bucket, we have to add that bucket explicitly.
-	if e := h.exemplars[len(h.upperBounds)].Load(); e != nil {
-		b := &dto.Bucket{
-			CumulativeCount: new(count),
-			UpperBound:      new(math.Inf(1)),
-			Exemplar:        e.(*dto.Exemplar),
+	// If there is an exemplar for the +Inf bucket of a classic histogram, we
+	// have to add that bucket explicitly. Native-only histograms have no
+	// classic buckets, and findBucket stores their exemplars in this same
+	// slot, so skip the extra bucket in that case.
+	if len(h.upperBounds) > 0 {
+		if e := h.exemplars[len(h.upperBounds)].Load(); e != nil {
+			b := &dto.Bucket{
+				CumulativeCount: new(count),
+				UpperBound:      new(math.Inf(1)),
+				Exemplar:        e.(*dto.Exemplar),
+			}
+			his.Bucket = append(his.Bucket, b)
 		}
-		his.Bucket = append(his.Bucket, b)
 	}
 	if h.nativeHistogramSchema > math.MinInt32 {
 		his.ZeroThreshold = new(math.Float64frombits(atomic.LoadUint64(&coldCounts.nativeHistogramZeroThresholdBits)))

@@ -563,6 +563,137 @@ func TestHistogramExemplar(t *testing.T) {
 	}
 }
 
+func TestHistogramWriteInfBucketExemplar(t *testing.T) {
+	now := time.Now()
+
+	tests := []struct {
+		name               string
+		opts               HistogramOpts
+		observe            float64
+		wantClassicBuckets int
+		wantInfExemplar    bool
+		wantNativeExemplar bool
+	}{
+		{
+			name: "native-only histogram after ObserveWithExemplar exposes no classic buckets",
+			opts: HistogramOpts{
+				Name:                        "test",
+				Help:                        "test help",
+				NativeHistogramBucketFactor: 1.1,
+				now:                         func() time.Time { return now },
+			},
+			observe:            5,
+			wantClassicBuckets: 0,
+			wantInfExemplar:    false,
+			wantNativeExemplar: true,
+		},
+		{
+			name: "classic-only histogram exposes explicit +Inf bucket with exemplar",
+			opts: HistogramOpts{
+				Name:    "test",
+				Help:    "test help",
+				Buckets: []float64{1, 2, 3, 4},
+				now:     func() time.Time { return now },
+			},
+			observe:            4.5,
+			wantClassicBuckets: 5,
+			wantInfExemplar:    true,
+			wantNativeExemplar: false,
+		},
+		{
+			name: "mixed histogram exposes explicit +Inf bucket with exemplar",
+			opts: HistogramOpts{
+				Name:                        "test",
+				Help:                        "test help",
+				Buckets:                     []float64{1, 2, 3, 4},
+				NativeHistogramBucketFactor: 1.1,
+				now:                         func() time.Time { return now },
+			},
+			observe:            4.5,
+			wantClassicBuckets: 5,
+			wantInfExemplar:    true,
+			wantNativeExemplar: true,
+		},
+		{
+			name: "classic-only histogram without +Inf exemplar omits explicit +Inf bucket",
+			opts: HistogramOpts{
+				Name:    "test",
+				Help:    "test help",
+				Buckets: []float64{1, 2, 3, 4},
+				now:     func() time.Time { return now },
+			},
+			observe:            1.5,
+			wantClassicBuckets: 4,
+			wantInfExemplar:    false,
+			wantNativeExemplar: false,
+		},
+		{
+			name: "mixed histogram without +Inf exemplar omits explicit +Inf bucket",
+			opts: HistogramOpts{
+				Name:                        "test",
+				Help:                        "test help",
+				Buckets:                     []float64{1, 2, 3, 4},
+				NativeHistogramBucketFactor: 1.1,
+				now:                         func() time.Time { return now },
+			},
+			observe:            1.5,
+			wantClassicBuckets: 4,
+			wantInfExemplar:    false,
+			wantNativeExemplar: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHistogram(tc.opts)
+			h.(ExemplarObserver).ObserveWithExemplar(tc.observe, Labels{"id": "1"})
+
+			m := &dto.Metric{}
+			if err := h.Write(m); err != nil {
+				t.Fatal(err)
+			}
+			his := m.GetHistogram()
+			if got := len(his.GetBucket()); got != tc.wantClassicBuckets {
+				t.Fatalf("got %d classic buckets, want %d: %v", got, tc.wantClassicBuckets, his.GetBucket())
+			}
+
+			var infBucket *dto.Bucket
+			for _, b := range his.GetBucket() {
+				if math.IsInf(b.GetUpperBound(), 1) {
+					if infBucket != nil {
+						t.Fatalf("got more than one +Inf bucket: %v", his.GetBucket())
+					}
+					infBucket = b
+				}
+			}
+			if tc.wantInfExemplar {
+				if infBucket == nil {
+					t.Fatal("expected explicit +Inf bucket with exemplar")
+				}
+				if infBucket.GetExemplar() == nil {
+					t.Fatal("expected exemplar on explicit +Inf bucket")
+				}
+				if got, want := infBucket.GetExemplar().GetValue(), tc.observe; got != want {
+					t.Errorf("got +Inf exemplar value %v, want %v", got, want)
+				}
+			} else if infBucket != nil {
+				t.Fatalf("unexpected +Inf bucket: %v", infBucket)
+			}
+
+			if tc.wantNativeExemplar {
+				if got := len(his.GetExemplars()); got != 1 {
+					t.Fatalf("got %d native exemplars, want 1: %v", got, his.GetExemplars())
+				}
+				if got, want := his.GetExemplars()[0].GetValue(), tc.observe; got != want {
+					t.Errorf("got native exemplar value %v, want %v", got, want)
+				}
+			} else if got := len(his.GetExemplars()); got != 0 {
+				t.Fatalf("got %d native exemplars, want 0: %v", got, his.GetExemplars())
+			}
+		})
+	}
+}
+
 func TestNativeHistogram(t *testing.T) {
 	now := time.Now()
 
