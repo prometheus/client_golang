@@ -15,6 +15,7 @@ package prometheus
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"math/rand"
 	"sort"
@@ -260,6 +261,53 @@ func BenchmarkSummaryObserve4(b *testing.B) {
 
 func BenchmarkSummaryObserve8(b *testing.B) {
 	benchmarkSummaryObserve(8, b)
+}
+
+// BenchmarkSummaryObserveWithObjectives measures the quantile stream's cost for
+// the same batch sizes with different observation orders.
+func BenchmarkSummaryObserveWithObjectives(b *testing.B) {
+	cases := []struct {
+		name  string
+		value func(index, size int) float64
+	}{
+		{"ascending", func(index, _ int) float64 { return float64(index) }},
+		{"descending", func(index, size int) float64 { return float64(size - index) }},
+		{"repeated", func(index, _ int) float64 {
+			if index%1000 == 0 {
+				return 2
+			}
+			return 0
+		}},
+	}
+
+	for _, size := range []int{10_000, 100_000} {
+		for _, tc := range cases {
+			b.Run(fmt.Sprintf("%s/%d", tc.name, size), func(b *testing.B) {
+				values := make([]float64, size)
+				for i := range values {
+					values[i] = tc.value(i, size)
+				}
+
+				opts := SummaryOpts{
+					Name:       "batch_observation",
+					Help:       "Observations in one batch.",
+					Objectives: map[float64]float64{0.5: 0.05, 0.9: 0.01, 0.99: 0.001},
+				}
+				var metric dto.Metric
+				for b.Loop() {
+					s := NewSummary(opts)
+					for _, value := range values {
+						s.Observe(value)
+					}
+					// Include the final flush so background work does not spill into the next batch.
+					if err := s.Write(&metric); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/(float64(b.N)*float64(size)), "ns/observation")
+			})
+		}
+	}
 }
 
 func benchmarkSummaryWrite(w int, b *testing.B) {
