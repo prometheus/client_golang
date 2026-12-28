@@ -74,7 +74,7 @@ loop:
 			s = skipSpace(s)
 			if strings.HasPrefix(s, ";") {
 				s = skipSpace(s[1:])
-				if !strings.HasPrefix(s, "q=") {
+				if len(s) < 2 || !strings.EqualFold(s[:2], "q=") {
 					continue loop
 				}
 				spec.Q, s = expectQuality(s[2:])
