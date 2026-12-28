@@ -614,15 +614,18 @@ func newHistogram(desc *Desc, opts HistogramOpts, labelValues ...string) Histogr
 			}
 		}
 	}
-	// Finally we know the final length of h.upperBounds and can make buckets
-	// for both counts as well as exemplars:
+	// Allocate bucket counts after removing the implicit +Inf bound.
 	h.counts[0] = &histogramCounts{buckets: make([]uint64, len(h.upperBounds))}
 	atomic.StoreUint64(&h.counts[0].nativeHistogramZeroThresholdBits, math.Float64bits(h.nativeHistogramZeroThreshold))
 	atomic.StoreInt32(&h.counts[0].nativeHistogramSchema, h.nativeHistogramSchema)
 	h.counts[1] = &histogramCounts{buckets: make([]uint64, len(h.upperBounds))}
 	atomic.StoreUint64(&h.counts[1].nativeHistogramZeroThresholdBits, math.Float64bits(h.nativeHistogramZeroThreshold))
 	atomic.StoreInt32(&h.counts[1].nativeHistogramSchema, h.nativeHistogramSchema)
-	h.exemplars = make([]atomic.Value, len(h.upperBounds)+1)
+	// A classic histogram still needs an exemplar slot when +Inf is its only bucket.
+	hasClassicBuckets := len(h.upperBounds) > 0 || h.nativeHistogramSchema == math.MinInt32
+	if hasClassicBuckets {
+		h.exemplars = make([]atomic.Value, len(h.upperBounds)+1)
+	}
 
 	h.init(h) // Init self-collection.
 	return h
@@ -756,7 +759,7 @@ type histogram struct {
 
 	upperBounds                     []float64
 	labelPairs                      []*dto.LabelPair
-	exemplars                       []atomic.Value // One more than buckets (to include +Inf), each a *dto.Exemplar.
+	exemplars                       []atomic.Value // One *dto.Exemplar per classic bucket, including +Inf. Nil for native-only histograms.
 	nativeHistogramSchema           int32          // The initial schema. Set to math.MinInt32 if no sparse buckets are used.
 	nativeHistogramZeroThreshold    float64        // The initial zero threshold.
 	nativeHistogramMaxZeroThreshold float64
@@ -860,14 +863,15 @@ func (h *histogram) Write(out *dto.Metric) error {
 			his.Bucket[i].Exemplar = e.(*dto.Exemplar)
 		}
 	}
-	// If there is an exemplar for the +Inf bucket, we have to add that bucket explicitly.
-	if e := h.exemplars[len(h.upperBounds)].Load(); e != nil {
-		b := &dto.Bucket{
-			CumulativeCount: new(count),
-			UpperBound:      new(math.Inf(1)),
-			Exemplar:        e.(*dto.Exemplar),
+	// Add the classic +Inf bucket explicitly only if it has an exemplar.
+	if h.exemplars != nil {
+		if e := h.exemplars[len(h.upperBounds)].Load(); e != nil {
+			his.Bucket = append(his.Bucket, &dto.Bucket{
+				CumulativeCount: new(count),
+				UpperBound:      new(math.Inf(1)),
+				Exemplar:        e.(*dto.Exemplar),
+			})
 		}
-		his.Bucket = append(his.Bucket, b)
 	}
 	if h.nativeHistogramSchema > math.MinInt32 {
 		his.ZeroThreshold = new(math.Float64frombits(atomic.LoadUint64(&coldCounts.nativeHistogramZeroThresholdBits)))
@@ -1185,10 +1189,8 @@ func (h *histogram) resetCounts(counts *histogramCounts) {
 	deleteSyncMap(&counts.nativeHistogramBucketsPositive)
 }
 
-// updateExemplar replaces the exemplar for the provided classic bucket.
-// With empty labels, it's a no-op. It panics if any of the labels is invalid.
-// If histogram is native, the exemplar will be cached into nativeExemplars,
-// which has a limit, and will remove one exemplar when limit is reached.
+// Update the classic bucket exemplar and the native exemplar list as applicable.
+// Nil labels leave exemplars unchanged. Invalid labels always cause a panic.
 func (h *histogram) updateExemplar(v float64, bucket int, l Labels) {
 	if l == nil {
 		return
@@ -1197,7 +1199,9 @@ func (h *histogram) updateExemplar(v float64, bucket int, l Labels) {
 	if err != nil {
 		panic(err)
 	}
-	h.exemplars[bucket].Store(e)
+	if h.exemplars != nil {
+		h.exemplars[bucket].Store(e)
+	}
 	doSparse := h.nativeHistogramSchema > math.MinInt32 && !math.IsNaN(v)
 	if doSparse {
 		h.nativeExemplars.addExemplar(e)
