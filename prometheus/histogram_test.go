@@ -563,6 +563,123 @@ func TestHistogramExemplar(t *testing.T) {
 	}
 }
 
+func TestNativeOnlyHistogramExemplar(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		buckets      []float64
+		maxExemplars int
+		ttl          time.Duration
+	}{
+		{name: "Default settings."},
+		{name: "Empty buckets with configured exemplars.", buckets: []float64{}, maxExemplars: 5, ttl: time.Minute},
+		{name: "Explicit positive infinity bound only.", buckets: []float64{math.Inf(1)}},
+		{name: "Disabled native exemplars.", maxExemplars: -1},
+	} {
+		opts := HistogramOpts{
+			Name:                        "test",
+			Buckets:                     tc.buckets,
+			NativeHistogramBucketFactor: 1.1,
+			NativeHistogramMaxExemplars: tc.maxExemplars,
+			NativeHistogramExemplarTTL:  tc.ttl,
+		}
+		for name, h := range map[string]*histogram{
+			"Histogram":    NewHistogram(opts).(*histogram),
+			"HistogramVec": NewHistogramVec(opts, []string{"method"}).WithLabelValues("GET").(*histogram),
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				write := func(wantCount uint64) []*dto.Exemplar {
+					t.Helper()
+					var m dto.Metric
+					if err := h.Write(&m); err != nil {
+						t.Fatal(err)
+					}
+					if got := m.Histogram.GetSampleCount(); got != wantCount {
+						t.Errorf("Got sample count %d, want %d.", got, wantCount)
+					}
+					if got := m.Histogram.Bucket; len(got) != 0 {
+						t.Errorf("Got classic buckets %v, want none.", got)
+					}
+					return m.Histogram.Exemplars
+				}
+
+				write(0)
+				for i, v := range []float64{1, -1, math.Inf(1), math.NaN()} {
+					h.ObserveWithExemplar(v, Labels{"id": "1"})
+					write(uint64(i + 1))
+				}
+				h.ObserveWithExemplar(2, nil)
+				h.ObserveWithExemplar(3, Labels{})
+				want := []float64{-1, 1, 3, math.Inf(1)}
+				if tc.maxExemplars < 0 {
+					want = nil
+				}
+				compareNativeExemplarValues(t, write(6), want)
+				if h.exemplars != nil {
+					t.Error("Native-only histogram allocated classic exemplars.")
+				}
+
+				h.reset()
+				write(0)
+				expectPanic(t, func() {
+					h.ObserveWithExemplar(1, Labels{"__reserved": "x"})
+				}, "Expected invalid exemplar labels to panic.")
+			})
+		}
+	}
+}
+
+func TestHistogramExemplarInfBucket(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		opts       HistogramOpts
+		wantFinite int
+		wantNative []float64
+	}{
+		{
+			name: "Classic histogram with only a positive infinity bound.",
+			opts: HistogramOpts{Name: "test", Buckets: []float64{math.Inf(1)}},
+		},
+		{
+			name:       "Hybrid histogram.",
+			opts:       HistogramOpts{Name: "test", Buckets: []float64{1}, NativeHistogramBucketFactor: 1.1},
+			wantFinite: 1,
+			wantNative: []float64{1, 2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHistogram(tc.opts)
+			var m dto.Metric
+			if err := h.Write(&m); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(m.Histogram.Bucket); got != tc.wantFinite {
+				t.Errorf("Got %d classic buckets before observations, want %d.", got, tc.wantFinite)
+			}
+			for _, v := range []float64{1, 2} {
+				h.(ExemplarObserver).ObserveWithExemplar(v, Labels{"id": "1"})
+			}
+			if err := h.Write(&m); err != nil {
+				t.Fatal(err)
+			}
+			buckets := m.Histogram.Bucket
+			if want := tc.wantFinite + 1; len(buckets) != want {
+				t.Fatalf("Got %d classic buckets, want %d.", len(buckets), want)
+			}
+			if tc.wantFinite > 0 {
+				b := buckets[0]
+				if b.GetUpperBound() != 1 || b.GetCumulativeCount() != 1 || b.GetExemplar().GetValue() != 1 {
+					t.Errorf("Unexpected finite bucket %v.", b)
+				}
+			}
+			inf := buckets[tc.wantFinite]
+			if !math.IsInf(inf.GetUpperBound(), 1) || inf.GetCumulativeCount() != 2 || inf.GetExemplar().GetValue() != 2 {
+				t.Errorf("Unexpected +Inf bucket %v.", inf)
+			}
+			compareNativeExemplarValues(t, m.Histogram.Exemplars, tc.wantNative)
+		})
+	}
+}
+
 func TestNativeHistogram(t *testing.T) {
 	now := time.Now()
 
@@ -1663,8 +1780,9 @@ func TestNativeHistogramExemplar(t *testing.T) {
 }
 
 func compareNativeExemplarValues(t *testing.T, exps []*dto.Exemplar, values []float64) {
+	t.Helper()
 	if len(exps) != len(values) {
-		t.Errorf("the count of exemplars is not %d", len(values))
+		t.Fatalf("Got %d native exemplars, want %d.", len(exps), len(values))
 	}
 	for i, e := range exps {
 		if e.GetValue() != values[i] {
