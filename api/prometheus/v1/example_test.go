@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -113,6 +114,59 @@ func ExampleAPI_queryRangeWithUserAgent() {
 	client, err := api.NewClient(api.Config{
 		Address:      DemoPrometheusURL,
 		RoundTripper: userAgentRoundTripper{name: "Client-Golang", rt: api.DefaultRoundTripper},
+	})
+	if err != nil {
+		fmt.Printf("Error creating client: %v\n", err)
+		os.Exit(1)
+	}
+
+	v1api := v1.NewAPI(client)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	r := v1.Range{
+		Start: time.Now().Add(-time.Hour),
+		End:   time.Now(),
+		Step:  time.Minute,
+	}
+	result, warnings, infos, err := v1api.QueryRange(ctx, "rate(prometheus_tsdb_head_samples_appended_total[5m])", r)
+	if err != nil {
+		fmt.Printf("Error querying Prometheus: %v\n", err)
+		os.Exit(1)
+	}
+	if len(warnings) > 0 {
+		fmt.Printf("Warnings: %v\n", warnings)
+	}
+	if len(infos) > 0 {
+		fmt.Printf("Infos: %v\n", infos)
+	}
+	fmt.Printf("Result:\n%v\n", result)
+}
+
+type queryParamsRoundTripper struct {
+	params url.Values
+	rt     http.RoundTripper
+}
+
+// RoundTrip implements the http.RoundTripper interface.
+func (q queryParamsRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	// The specification of http.RoundTripper says that it shouldn't mutate
+	// the request, so modify a clone.
+	r = r.Clone(r.Context())
+	query := r.URL.Query()
+	maps.Copy(query, q.params)
+	r.URL.RawQuery = query.Encode()
+	return q.rt.RoundTrip(r)
+}
+
+// This example adds URL query parameters to every request. Use it for parameters
+// that are not part of the Prometheus HTTP API, such as partial_response in Thanos.
+func ExampleAPI_queryRangeWithQueryParams() {
+	client, err := api.NewClient(api.Config{
+		Address: DemoPrometheusURL,
+		RoundTripper: queryParamsRoundTripper{
+			params: url.Values{"partial_response": {"false"}},
+			rt:     api.DefaultRoundTripper,
+		},
 	})
 	if err != nil {
 		fmt.Printf("Error creating client: %v\n", err)
