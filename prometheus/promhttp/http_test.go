@@ -77,6 +77,29 @@ type mockTransactionGatherer struct {
 	doneInvoked   int
 }
 
+// partialEncodingGatherer returns one encodable metric family followed by a
+// metric family that the text encoder rejects, triggering an encoding error
+// after part of the response has already been written.
+type partialEncodingGatherer struct{}
+
+func (partialEncodingGatherer) Gather() ([]*dto.MetricFamily, error) {
+	gaugeName, counterName := "a_good", "b_bad"
+	gaugeType, counterType := dto.MetricType_GAUGE, dto.MetricType_COUNTER
+	gaugeValue := 1.0
+	return []*dto.MetricFamily{
+		{
+			Name:   &gaugeName,
+			Type:   &gaugeType,
+			Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: &gaugeValue}}},
+		},
+		{
+			Name:   &counterName,
+			Type:   &counterType,
+			Metric: []*dto.Metric{{}},
+		},
+	}, nil
+}
+
 func (g *mockTransactionGatherer) Gather() (_ []*dto.MetricFamily, done func(), err error) {
 	g.gatherInvoked++
 	mfs, err := g.g.Gather()
@@ -103,6 +126,39 @@ func readCompressedBody(r io.Reader, comp Compression) (string, error) {
 		return string(got), err
 	}
 	return "", errors.New("Unsupported compression")
+}
+
+func TestHandlerHTTPErrorOnErrorAbortsEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		encoding string
+		timeout  time.Duration
+	}{
+		{name: "identity", encoding: "identity"},
+		{name: "gzip", encoding: "gzip"},
+		{name: "timeout", encoding: "identity", timeout: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(HandlerFor(partialEncodingGatherer{}, HandlerOpts{
+				ErrorHandling: HTTPErrorOnError,
+				Timeout:       tc.timeout,
+			}))
+			defer srv.Close()
+
+			req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+			if err != nil {
+				t.Fatalf("unexpected error creating request: %v", err)
+			}
+			req.Header.Set("Accept-Encoding", tc.encoding)
+
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				body, readErr := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				t.Fatalf("expected an aborted response, got status %d with body %q (read error: %v)", resp.StatusCode, body, readErr)
+			}
+		})
+	}
 }
 
 func TestHandlerErrorHandling(t *testing.T) {
