@@ -350,7 +350,12 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 			encodingHeader = string(Identity)
 		}
 
-		defer closeWriter()
+		abortResponse := false
+		defer func() {
+			if !abortResponse {
+				closeWriter()
+			}
+		}()
 
 		// Set Content-Encoding only when data is compressed
 		if encodingHeader != string(Identity) {
@@ -366,11 +371,10 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 		}
 		enc = expfmt.NewEncoder(w, contentType, encOpts...)
 
-		// handleError handles the error according to opts.ErrorHandling
-		// and returns true if we have to abort after the handling.
-		handleError := func(err error) bool {
+		// handleError handles the error according to opts.ErrorHandling.
+		handleError := func(err error) {
 			if err == nil {
-				return false
+				return
 			}
 			if opts.ErrorLog != nil {
 				opts.ErrorLog.Println("error encoding and sending metric family:", err)
@@ -380,14 +384,15 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 			case PanicOnError:
 				panic(err)
 			case HTTPErrorOnError:
-				// We cannot really send an HTTP error at this
-				// point because we most likely have written
-				// something to rsp already. But at least we can
-				// stop sending.
-				return true
+				// We cannot send an HTTP error at this point because
+				// something may already have been written to rsp. Abort
+				// the response instead of finishing it with a valid
+				// trailer, so clients do not mistake partial metrics
+				// for a complete scrape.
+				abortResponse = true
+				panic(http.ErrAbortHandler)
 			}
 			// Do nothing in all other cases, including ContinueOnError.
-			return false
 		}
 
 		// Build metric name filter set from query params (if any). The URL
@@ -414,15 +419,11 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 				mf = truncateMetricFamilyExemplars(mf, openMetrics1ExemplarMaxRunes)
 				mf = omitNonSuffixUnit(mf, escapingScheme)
 			}
-			if handleError(enc.Encode(mf)) {
-				return
-			}
+			handleError(enc.Encode(mf))
 		}
 		if closer, ok := enc.(expfmt.Closer); ok {
 			// This in particular takes care of the final "# EOF\n" line for OpenMetrics.
-			if handleError(closer.Close()) {
-				return
-			}
+			handleError(closer.Close())
 		}
 	})
 
