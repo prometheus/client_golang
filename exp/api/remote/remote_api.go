@@ -551,10 +551,17 @@ func SnappyDecodeMiddleware(logger *slog.Logger) func(http.Handler) http.Handler
 				return
 			}
 
-			// Replace the body with decompressed data and remove Content-Encoding header.
-			r.Body = io.NopCloser(bytes.NewReader(decompressed))
-			r.Header.Del("Content-Encoding")
-			next.ServeHTTP(w, r)
+			// Clone the request so downstream handlers observe the decoded body and
+			// length without mutating the caller's request metadata.
+			decodedReq := r.Clone(r.Context())
+			decodedReq.Body = io.NopCloser(bytes.NewReader(decompressed))
+			decodedReq.ContentLength = int64(len(decompressed))
+			decodedReq.TransferEncoding = nil
+			decodedReq.Header.Del("Content-Encoding")
+			if len(decodedReq.Header.Values("Content-Length")) > 0 {
+				decodedReq.Header.Set("Content-Length", strconv.Itoa(len(decompressed)))
+			}
+			next.ServeHTTP(w, decodedReq)
 		})
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1049,6 +1050,141 @@ func TestSnappyDecodeMiddleware(t *testing.T) {
 		body := rw.Body.String()
 		if !strings.Contains(body, "corrupt input") {
 			t.Fatalf("expected error message about corrupt input, got: %s", body)
+		}
+	})
+
+	t.Run("updates content length after decompression", func(t *testing.T) {
+		sym := writev2.NewSymbolTable()
+		longVal := strings.Repeat("compressible_label_value_", 32)
+		expReq := &writev2.Request{
+			Timeseries: []*writev2.TimeSeries{
+				{
+					Metadata: &writev2.Metadata{
+						Type:    writev2.Metadata_METRIC_TYPE_COUNTER,
+						HelpRef: sym.Symbolize("My lovely counter"),
+					},
+					LabelsRefs: sym.SymbolizeLabels([]string{"__name__", "metric1", "long_label", longVal}, nil),
+					Samples: []*writev2.Sample{
+						{Value: 1.1, Timestamp: 1214141},
+					},
+				},
+			},
+			Symbols: sym.Symbols(),
+		}
+		serializedExpReq, err := proto.Marshal(expReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compressedExpReq := snappy.Encode(nil, serializedExpReq)
+		if len(compressedExpReq) == len(serializedExpReq) {
+			t.Fatalf("test setup expected compressed length (%d) to differ from decompressed length (%d)", len(compressedExpReq), len(serializedExpReq))
+		}
+
+		for _, tc := range []struct {
+			name              string
+			contentLength     int64
+			transferEncoding  []string
+			contentLenHeaders []string
+			wantHeader        []string
+		}{
+			{
+				name:          "standard server request without Content-Length header",
+				contentLength: int64(len(compressedExpReq)),
+				wantHeader:    nil,
+			},
+			{
+				name:              "request with explicit stale Content-Length header",
+				contentLength:     int64(len(compressedExpReq)),
+				contentLenHeaders: []string{strconv.Itoa(len(compressedExpReq))},
+				wantHeader:        []string{strconv.Itoa(len(serializedExpReq))},
+			},
+			{
+				name:             "chunked request with unknown incoming length",
+				contentLength:    -1,
+				transferEncoding: []string{"chunked"},
+				wantHeader:       nil,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotContentLength int64
+				var gotTransferEncoding []string
+				var gotContentLengthHeaders []string
+				var gotContentEncoding string
+				var gotBody []byte
+
+				downstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotContentLength = r.ContentLength
+					gotTransferEncoding = append([]string(nil), r.TransferEncoding...)
+					gotContentLengthHeaders = append([]string(nil), r.Header.Values("Content-Length")...)
+					gotContentEncoding = r.Header.Get("Content-Encoding")
+					var readErr error
+					gotBody, readErr = io.ReadAll(io.LimitReader(r.Body, r.ContentLength))
+					if readErr != nil {
+						t.Fatalf("failed to read body: %v", readErr)
+					}
+					w.WriteHeader(http.StatusOK)
+				})
+
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressedExpReq))
+				r.ContentLength = tc.contentLength
+				r.TransferEncoding = append([]string(nil), tc.transferEncoding...)
+				r.Header.Set("Content-Encoding", "snappy")
+				for _, h := range tc.contentLenHeaders {
+					r.Header.Add("Content-Length", h)
+				}
+				rw := httptest.NewRecorder()
+
+				SnappyDecodeMiddleware(tLogger)(downstream).ServeHTTP(rw, r)
+
+				if rw.Code != http.StatusOK {
+					t.Fatalf("expected status 200, got %d: %s", rw.Code, rw.Body.String())
+				}
+				if gotContentLength != int64(len(serializedExpReq)) {
+					t.Fatalf("expected downstream r.ContentLength=%d, got %d", len(serializedExpReq), gotContentLength)
+				}
+				if len(gotTransferEncoding) != 0 {
+					t.Fatalf("expected empty downstream TransferEncoding, got %v", gotTransferEncoding)
+				}
+				if diff := cmp.Diff(tc.wantHeader, gotContentLengthHeaders); diff != "" {
+					t.Fatalf("unexpected downstream Content-Length header values: %s", diff)
+				}
+				if gotContentEncoding != "" {
+					t.Fatalf("expected empty downstream Content-Encoding header, got %q", gotContentEncoding)
+				}
+				if !bytes.Equal(gotBody, serializedExpReq) {
+					t.Fatalf("expected %d decoded bytes, got %d", len(serializedExpReq), len(gotBody))
+				}
+				var decoded writev2.Request
+				if err := proto.Unmarshal(gotBody, &decoded); err != nil {
+					t.Fatalf("failed to unmarshal bounded body: %v", err)
+				}
+				if diff := cmp.Diff(expReq, &decoded, protocmp.Transform()); diff != "" {
+					t.Fatalf("decoded protobuf mismatch: %s", diff)
+				}
+				if len(decoded.Symbols) == 0 || decoded.Symbols[0] != "" {
+					t.Fatalf("expected valid symbol table starting with empty string, got %v", decoded.Symbols)
+				}
+				gotLabels, err := writev2.DesymbolizeLabels(decoded.Timeseries[0].LabelsRefs, decoded.Symbols, nil)
+				if err != nil {
+					t.Fatalf("failed to desymbolize labels: %v", err)
+				}
+				if diff := cmp.Diff([]string{"__name__", "metric1", "long_label", longVal}, gotLabels); diff != "" {
+					t.Fatalf("unexpected desymbolized labels: %s", diff)
+				}
+				// Verify caller's original request metadata was not mutated in place.
+				if r.ContentLength != tc.contentLength {
+					t.Fatalf("expected caller r.ContentLength=%d preserved, got %d", tc.contentLength, r.ContentLength)
+				}
+				if diff := cmp.Diff(tc.transferEncoding, r.TransferEncoding); diff != "" {
+					t.Fatalf("expected caller TransferEncoding preserved: %s", diff)
+				}
+				if diff := cmp.Diff(tc.contentLenHeaders, r.Header.Values("Content-Length")); diff != "" {
+					t.Fatalf("expected caller Content-Length header preserved: %s", diff)
+				}
+				if got := r.Header.Get("Content-Encoding"); got != "snappy" {
+					t.Fatalf("expected caller Content-Encoding preserved as %q, got %q", "snappy", got)
+				}
+			})
 		}
 	})
 }
