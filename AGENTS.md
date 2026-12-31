@@ -8,17 +8,18 @@ This document captures patterns, conventions, and preferences observed from main
 
 `client_golang` is a foundational Go library (v1) relied upon by thousands of production services across the Go ecosystem.
 
-- **No Breaking Changes:** Breaking changes to exported APIs, interfaces, struct definitions, or metric registration behaviors in stable packages (`prometheus`, `promhttp`, `api/prometheus/...`) are **strictly prohibited**.
-- Do not remove, rename, or alter the signatures of exported functions, methods, or structs.
+- **No Breaking Changes in Stable Packages:** Breaking changes to exported APIs, interfaces, struct definitions, or metric registration behaviors in stable v1 packages (`prometheus`, `promhttp`) are **strictly prohibited**.
+- Do not remove, rename, or alter the signatures of exported functions, methods, or structs in stable packages.
 - Even subtle behavioral breaking changes (such as how labels are validated, how partial matches behave in `DeletePartialMatch`, or how panics are handled across wrapped collectors) must be avoided or safeguarded to preserve existing contracts.
-- If an API change or new capability is needed, ensure it is completely backward-compatible or introduce it inside the `exp/` module.
+- **`api/prometheus/...` Experimental Status:** Per [README.md](README.md), `api/prometheus/...` is still experimental/alpha and breaking changes there do not trigger a new major release. Even so, preserve existing caller compatibility by default, and get maintainer alignment plus a migration note whenever a breaking change is justified.
+- If a new capability is needed, keep it backward-compatible (for example, via opt-in options or `prometheus.V2.*`) or place decoupled unstable packages inside the `exp/` module.
 
 ---
 
-## Experimental Features & Decoupling (`exp/` Module)
+## Experimental Features & Core Extensions (`exp/` Module vs. Root Module)
 
-- **Use the `exp/` Module for Experimentation:** When introducing new capabilities, evolving APIs, unproven performance optimizations (such as sharded per-P counters, TTL eviction mechanisms, or alternative compression techniques), place them in the `exp/` module (`github.com/prometheus/client_golang/exp/...`).
-- **Decoupling from Stable v1:** Building inside `exp/` decouples experimental development from the strict compatibility guarantees of the core `prometheus` package. It enables rapid iteration and gathering real-world user feedback without risking breaking changes to stable v1 contracts.
+- **Use the `exp/` Module for Decoupled Unstable Packages:** Place standalone experimental packages with explicitly unstable APIs (such as `exp/api/remote`, see [exp/README.md](exp/README.md)) in the `exp/` module (`github.com/prometheus/client_golang/exp/...`). Because `exp/` is a separate Go module, it decouples experimental development from the strict compatibility guarantees of the root v1 module.
+- **Use Opt-In Options or `prometheus.V2.*` for Core Instrumentation Extensions:** Backward-compatible extensions to core `prometheus` or `promhttp` types can live in the root module when kept strictly opt-in with zero overhead on default paths, such as `prometheus.V2.*` constructors (see [`prometheus/vnext.go`](prometheus/vnext.go)) or opt-in `promhttp.HandlerOpts` fields. Because they ship in the v1 root module, keep existing default paths backward-compatible, and treat new root-module APIs as stable v1 contracts unless explicitly marked experimental in doc comments and `CHANGELOG.md` (per [README.md](README.md), such as `prometheus.V2.*` and opt-in experimental options).
 - Note that `exp/` has its own `go.mod` file and dependency management; ensure dependency updates in `exp/` are handled cleanly without impacting the root go module.
 
 ---
@@ -107,7 +108,7 @@ Maintainers take performance and allocations seriously across hot paths (`WithLa
 - **Capitalization & Full Stops:** All comments across Go source files (including exported doc comments, unexported comments, inline comments, and test descriptions) **must start with a capital letter and end with a full stop (`.`) at the end of each sentence**. Ensure every single sentence within a comment block ends with a period (`.`).
 - **Exposed Objects Doc Comments:** All exported packages, structs, interfaces, methods, functions, and constants must have complete, clear doc comments explaining their behavior and contracts.
 - **State Assumptions & Contracts:** State assumptions clearly. If ownership or lifetime semantics (such as map retention vs copying) matter, document them at the interface/struct definition and not just in the implementation.
-- **Linting & Linter Rules:** Run `make lint` before submitting. The project uses `golangci-lint` with specific linter rules (including `gocritic` checks such as `emptyStringTest`). Fix linter findings directly in the code rather than suppressing them with `//nolint` directives unless there is a confirmed false-positive. Use `//nolint:linter1` sparingly and always include an explanatory comment.
+- **Linting & Linter Rules:** Run `make lint` before submitting (and run `golangci-lint run ./<pkg>` from inside modified submodules such as `exp/`). The project configures `golangci-lint` in [`.golangci.yml`](.golangci.yml). Fix linter findings directly in the code rather than suppressing them with `//nolint` directives unless there is a confirmed false-positive. Use `//nolint:linter1` sparingly and always include an explanatory comment.
 
 ---
 

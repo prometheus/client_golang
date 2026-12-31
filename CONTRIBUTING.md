@@ -8,13 +8,17 @@ Prometheus uses GitHub to manage reviews of pull requests.
   addressing (with `@...`) the maintainer of this repository (see
   [MAINTAINERS.md](MAINTAINERS.md)) in the description of the pull request.
 
-* If you plan to do something more involved, first discuss your ideas
-  on our [mailing list](https://groups.google.com/forum/?fromgroups#!forum/prometheus-developers).
+* If you plan to do something more involved (such as adding a new public API),
+  first open a [GitHub issue](https://github.com/prometheus/client_golang/issues)
+  to align on the use case and design (or, for broader changes affecting
+  Prometheus as a whole, discuss your ideas on our
+  [mailing list](https://groups.google.com/forum/?fromgroups#!forum/prometheus-developers)).
+  Once the direction is clear, a draft PR is welcome for diff-level discussion.
   This will avoid unnecessary work and surely give you and us a good deal
   of inspiration.
 
 * Relevant coding style guidelines are the [Go Code Review
-  Comments](https://code.google.com/p/go-wiki/wiki/CodeReviewComments)
+  Comments](https://go.dev/wiki/CodeReviewComments)
   and the _Formatting and style_ section of Peter Bourgon's [Go: Best
   Practices for Production
   Environments](http://peter.bourgon.org/go-in-production/#formatting-and-style).

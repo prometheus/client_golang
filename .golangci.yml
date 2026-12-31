@@ -37,12 +37,22 @@ linters:
       rules:
         main:
           deny:
-            - pkg: github.com/stretchr/testify/assert
-              desc: Use github.com/stretchr/testify/require instead of github.com/stretchr/testify/assert
             - pkg: github.com/go-kit/kit/log
               desc: Use github.com/go-kit/log instead of github.com/go-kit/kit/log
             - pkg: io/ioutil
               desc: Use corresponding 'os' or 'io' functions instead.
+        no-testify:
+          files:
+            - "!**/api/prometheus/v1/paritytest/**"
+          deny:
+            - pkg: github.com/stretchr/testify
+              desc: Avoid adding github.com/stretchr/testify; use the Go standard library testing package or local test helpers instead.
+        paritytest:
+          files:
+            - "**/api/prometheus/v1/paritytest/**"
+          deny:
+            - pkg: github.com/stretchr/testify/assert
+              desc: Use github.com/stretchr/testify/require instead of github.com/stretchr/testify/assert
     errcheck:
       exclude-functions:
         # The following 2 methods always return nil as the error
