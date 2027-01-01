@@ -78,12 +78,8 @@ func LintCamelCase(mf *dto.MetricFamily) []error {
 		problems = append(problems, errors.New("metric names should be written in 'snake_case' not 'camelCase'"))
 	}
 
-	for _, m := range mf.GetMetric() {
-		for _, l := range m.GetLabel() {
-			if camelCase.FindString(l.GetName()) != "" {
-				problems = append(problems, errors.New("label names should be written in 'snake_case' not 'camelCase'"))
-			}
-		}
+	if hasLabelName(mf, camelCase.MatchString) {
+		problems = append(problems, errors.New("label names should be written in 'snake_case' not 'camelCase'"))
 	}
 	return problems
 }

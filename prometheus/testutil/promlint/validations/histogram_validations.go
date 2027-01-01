@@ -46,18 +46,26 @@ func LintHistogramSummaryReserved(mf *dto.MetricFamily) []error {
 		problems = append(problems, errors.New(`non-histogram and non-summary metrics should not have "_sum" suffix`))
 	}
 
-	for _, m := range mf.GetMetric() {
-		for _, l := range m.GetLabel() {
-			ln := l.GetName()
-
-			if !isHistogram && ln == "le" {
-				problems = append(problems, errors.New(`non-histogram metrics should not have "le" label`))
-			}
-			if !isSummary && ln == "quantile" {
-				problems = append(problems, errors.New(`non-summary metrics should not have "quantile" label`))
-			}
-		}
+	if !isHistogram && hasLabelName(mf, func(ln string) bool { return ln == "le" }) {
+		problems = append(problems, errors.New(`non-histogram metrics should not have "le" label`))
+	}
+	if !isSummary && hasLabelName(mf, func(ln string) bool { return ln == "quantile" }) {
+		problems = append(problems, errors.New(`non-summary metrics should not have "quantile" label`))
 	}
 
 	return problems
+}
+
+// hasLabelName reports whether any metric of the family has a label name that
+// matches. Problems with label names are reported once per family, not once for
+// every series that carries the label.
+func hasLabelName(mf *dto.MetricFamily, match func(string) bool) bool {
+	for _, m := range mf.GetMetric() {
+		for _, l := range m.GetLabel() {
+			if match(l.GetName()) {
+				return true
+			}
+		}
+	}
+	return false
 }

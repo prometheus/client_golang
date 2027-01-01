@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -992,5 +993,32 @@ func TestLintMetricFamilyWithoutNameDoesNotPanic(t *testing.T) {
 	}
 	if !reflect.DeepEqual(want, problems) {
 		t.Fatalf("unexpected problems:\n- want: %v\n-  got: %v", want, problems)
+	}
+}
+
+func TestLintLabelProblemsAreReportedOncePerFamily(t *testing.T) {
+	const in = `
+# HELP x_requests Requests.
+# TYPE x_requests gauge
+x_requests{statusCode="200",le="1",quantile="0.5"} 1
+x_requests{statusCode="404",le="1",quantile="0.5"} 1
+x_requests{statusCode="500",le="1",quantile="0.5"} 1
+`
+	problems, err := promlint.New(strings.NewReader(in)).Lint()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []string{
+		"label names should be written in 'snake_case' not 'camelCase'",
+		`non-histogram metrics should not have "le" label`,
+		`non-summary metrics should not have "quantile" label`,
+	}
+	got := make([]string, len(problems))
+	for i, p := range problems {
+		got[i] = p.Text
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got problems %q, want %q", got, want)
 	}
 }
