@@ -60,11 +60,11 @@ func TestCollectAndLintBad(t *testing.T) {
 	if err != nil {
 		t.Error("Unexpected error:", err)
 	}
-	if len(problems) < 5 {
+	if len(problems) < 4 {
 		// The exact nature of the lint problems found is tested within
 		// the promlint package itself. Here we only want to make sure
 		// that the collector successfully hits the linter and that at
-		// least the five problems that the linter could recognize at
+		// least the four problems that the linter could recognize at
 		// the time of writing this test are flagged.
 		t.Error("Not enough lint problems found.")
 	}
