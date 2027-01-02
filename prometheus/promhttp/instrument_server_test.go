@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -841,6 +842,90 @@ func TestInstrumentTimeToFirstWrite(t *testing.T) {
 
 	if i != http.StatusOK {
 		t.Fatalf("failed to execute observeWriteHeader")
+	}
+}
+
+func TestInstrumentHandlerRepeatedWriteHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		want    int
+	}{
+		{
+			name: "error after an explicit status",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusAccepted)
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			want: http.StatusAccepted,
+		},
+		{
+			name: "error after a partial body",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, "partial")
+				http.Error(w, "encoding failed", http.StatusInternalServerError)
+			},
+			want: http.StatusOK,
+		},
+		{
+			name: "error after a flush",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.(http.Flusher).Flush()
+				http.Error(w, "encoding failed", http.StatusInternalServerError)
+			},
+			want: http.StatusOK,
+		},
+		{
+			name: "final status after an informational one",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusNotFound)
+			},
+			want: http.StatusNotFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			requests := prometheus.NewCounterVec(
+				prometheus.CounterOpts{Name: "requests_total", Help: "Requests."},
+				[]string{"code"},
+			)
+			reg.MustRegister(requests)
+
+			srv := httptest.NewUnstartedServer(InstrumentHandlerCounter(requests, tc.handler))
+			// net/http logs every repeated WriteHeader call.
+			srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+			srv.Start()
+			defer srv.Close()
+
+			resp, err := srv.Client().Get(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The body ends after the handler returns, so the request is counted by then.
+			_, err = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.want {
+				t.Fatalf("client received status %d, want %d", resp.StatusCode, tc.want)
+			}
+
+			mfs, err := reg.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, mf := range mfs {
+				for _, m := range mf.GetMetric() {
+					got = append(got, m.GetLabel()[0].GetValue())
+				}
+			}
+			if len(got) != 1 || got[0] != strconv.Itoa(tc.want) {
+				t.Errorf("counted codes %v, want only the %d that the client received", got, tc.want)
+			}
+		})
 	}
 }
 
