@@ -63,6 +63,10 @@ func (r *responseWriterDelegator) WriteHeader(code int) {
 // Record the status and notify the observer without writing a header.
 // During ReadFrom the wrapped writer writes the header itself.
 func (r *responseWriterDelegator) recordHeader(code int) {
+	if r.wroteHeader && r.status >= http.StatusOK {
+		// The client received the first final status. net/http drops any later one.
+		return
+	}
 	if r.observeWriteHeader != nil && !r.wroteHeader {
 		// Call the observer once, even if the handler calls WriteHeader again.
 		r.observeWriteHeader(code)
