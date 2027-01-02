@@ -2347,6 +2347,62 @@ func TestNewConstNativeHistogramInvalidBuckets(t *testing.T) {
 			positiveBuckets: map[int]int64{0: 3},
 			wantErr:         "the sum of all bucket populations",
 		},
+		{
+			name:            "positive bucket counts overflow uint64",
+			count:           0,
+			sum:             0,
+			positiveBuckets: map[int]int64{0: math.MaxInt64, 1: math.MaxInt64, 2: 2},
+			wantErr:         "the sum of all bucket populations",
+		},
+		{
+			name:            "zero bucket and positive bucket overflow uint64",
+			count:           0,
+			sum:             0,
+			positiveBuckets: map[int]int64{0: 1},
+			zeroBucket:      math.MaxUint64,
+			wantErr:         "the sum of all bucket populations",
+		},
+		{
+			name:            "bucket sum exceeds count past MaxInt64 with NaN sum",
+			count:           0,
+			sum:             math.NaN(),
+			positiveBuckets: map[int]int64{0: math.MaxInt64, 1: 1},
+			wantErr:         "the sum of all bucket populations",
+		},
+		{
+			name:       "zero bucket exceeds count past MaxInt64 with NaN sum",
+			count:      0,
+			sum:        math.NaN(),
+			zeroBucket: uint64(math.MaxInt64) + 1,
+			wantErr:    "the sum of all bucket populations",
+		},
+		{
+			name:            "valid count above MaxInt64 with NaN sum",
+			count:           math.MaxUint64,
+			sum:             math.NaN(),
+			positiveBuckets: map[int]int64{0: 1},
+		},
+		{
+			name:            "valid bucket sum equal to MaxUint64",
+			count:           math.MaxUint64,
+			sum:             1,
+			positiveBuckets: map[int]int64{0: math.MaxInt64, 1: math.MaxInt64},
+			zeroBucket:      1,
+		},
+		{
+			name:            "negative bucket counts overflow uint64",
+			count:           0,
+			sum:             0,
+			negativeBuckets: map[int]int64{0: math.MaxInt64, 1: math.MaxInt64, 2: 2},
+			wantErr:         "the sum of all bucket populations",
+		},
+		{
+			name:            "negative bucket reported even when other buckets overflow",
+			count:           0,
+			sum:             0,
+			positiveBuckets: map[int]int64{0: math.MaxInt64, 1: math.MaxInt64, 2: 2, 3: -1},
+			wantErr:         "positive bucket 3 has a negative count of -1",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := NewConstNativeHistogram(

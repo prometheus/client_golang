@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"runtime"
 	"sort"
 	"sync"
@@ -1927,26 +1928,34 @@ type constNativeHistogram struct {
 }
 
 func validateCount(sum float64, count uint64, negativeBuckets, positiveBuckets map[int]int64, zeroBucket uint64) error {
-	var bucketPopulationSum int64
+	var (
+		bucketPopulationSum uint64
+		overflow            bool
+	)
+	addBucket := func(v uint64) {
+		var carry uint64
+		bucketPopulationSum, carry = bits.Add64(bucketPopulationSum, v, 0)
+		overflow = overflow || carry != 0
+	}
 	for i, v := range positiveBuckets {
 		if v < 0 {
 			return fmt.Errorf("positive bucket %d has a negative count of %d", i, v)
 		}
-		bucketPopulationSum += v
+		addBucket(uint64(v))
 	}
 	for i, v := range negativeBuckets {
 		if v < 0 {
 			return fmt.Errorf("negative bucket %d has a negative count of %d", i, v)
 		}
-		bucketPopulationSum += v
+		addBucket(uint64(v))
 	}
-	bucketPopulationSum += int64(zeroBucket)
+	addBucket(zeroBucket)
 
 	// If the sum of observations is NaN, the number of observations must be greater or equal to the sum of all bucket counts.
-	// Otherwise, the number of observations must be equal to the sum of all bucket counts .
-
-	if math.IsNaN(sum) && bucketPopulationSum > int64(count) ||
-		!math.IsNaN(sum) && bucketPopulationSum != int64(count) {
+	// Otherwise, the number of observations must be equal to the sum of all bucket counts.
+	if overflow ||
+		math.IsNaN(sum) && bucketPopulationSum > count ||
+		!math.IsNaN(sum) && bucketPopulationSum != count {
 		return errors.New("the sum of all bucket populations exceeds the count of observations")
 	}
 	return nil
